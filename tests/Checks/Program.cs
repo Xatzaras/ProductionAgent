@@ -278,4 +278,18 @@ Check("Retrieval uses recent conversation history and IntentRouter supports conv
     var decision=new IntentRouter(aiConfig,factory).Route(new("Εξήγησέ μου τι έφερες πριν",scope.Date,4,null,null,history),knowledge,CancellationToken.None,[],joinSchema).GetAwaiter().GetResult();
     Assert(decision.Operation=="conversation" && decision.Answer.Contains("2.896"));
 });
+Check("Retrieval prioritizes views mentioned in knowledge notes and expands view base tables",()=>{
+    var salesObjects=Enumerable.Range(1,10).Select(i=>new SchemaObject("dbo",$"SalesNoise{i:00}","TABLE","Sales noise table",[new SchemaColumn("SalesCol1","int",false,1,""),new SchemaColumn("SalesCol2","int",false,0,"")],null))
+        .Concat([
+            new SchemaObject("dbo","BZSalesForLogOn","VIEW","",[new SchemaColumn("BZDATE","datetime",false,0,""),new SchemaColumn("BZITEMCODE","varchar(25)",false,0,""),new SchemaColumn("BZQUANTITY","float",true,0,"")], "CREATE VIEW dbo.BZSalesForLogOn AS SELECT BZDATE, COMITEMS.BZCODE AS BZITEMCODE, BZQUANTITY FROM COMITEMS"),
+            new SchemaObject("dbo","COMITEMS","TABLE","",[new SchemaColumn("BZCODE","varchar(25)",false,1,""),new SchemaColumn("BZDESC","varchar(100)",true,0,"")],null)
+        ]).ToArray();
+    var bigSchema=new DatabaseSchema(SavedQueryPolicy.DatabaseName,DateTimeOffset.UtcNow,true,salesObjects,[],[]);
+    var salesEntry=new LibraryEntry(Guid.NewGuid(),"knowledge","BZSalesForLogOn","Το view BZSalesForLogOn έχει τις πωλήσεις.","","","","","user",DateTimeOffset.UtcNow,false);
+    var service=new KnowledgeRetrieval(libraryConfig,new FakeAiClients(_=>throw new Exception("No AI needed")));
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+    var context=service.Select("πωλήσεις salescol1",core,new("rev",[salesEntry],""),new("srev",bigSchema),CancellationToken.None,false).GetAwaiter().GetResult();
+    Assert(context.Schema.Any(t=>t.Name=="BZSalesForLogOn"));
+    Assert(context.Schema.Any(t=>t.Name=="COMITEMS"));
+});
 Console.WriteLine($"{passed} checks passed.");

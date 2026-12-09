@@ -30,14 +30,23 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
         var ranked=library.Entries.Select(e=>new {Entry=e,Score=Score(e.Title,terms)*4+Score(e.Content,terms)*2+Score(e.Sql+" "+e.Parameters+" "+e.Results,terms)})
             .Where(x=>x.Score>0).OrderByDescending(x=>x.Score).ThenByDescending(x=>x.Entry.CreatedAt).ToArray();
         var selected=ranked.Take(12).Select(x=>x.Entry).ToArray();
-        var references=string.Join("\n",selected.Where(e=>e.Kind=="query").Select(e=>e.Sql));
-        var scoredObjects=(schema?.Data.Objects ?? []).Select(o=>new {Object=o,Score=Score(o.Schema+" "+o.Name+" "+o.Description,terms)*4+
-            Score(string.Join(" ",o.Columns.Select(c=>c.Name+" "+c.Description)),terms)+(references.Contains(o.Name,StringComparison.OrdinalIgnoreCase)?25:0)})
-            .Where(x=>x.Score>0).OrderByDescending(x=>x.Score).ThenBy(x=>x.Object.Name).ToArray();
-        var objects=ExpandWithForeignKeys(scoredObjects.Select(x=>x.Object).Take(6).ToList(),scoredObjects.ToDictionary(x=>Key(x.Object),x=>x.Score,StringComparer.OrdinalIgnoreCase),schema?.Data,12);
         var text=new StringBuilder();
+        var coreText=new StringBuilder();
         foreach(var chunk in Regex.Split(core.Markdown,@"(?m)(?=^## )").OrderByDescending(c=>Score(c,terms)))
-            if(text.Length+chunk.Length<=16000)text.AppendLine(chunk);
+            if(coreText.Length+chunk.Length<=16000)coreText.AppendLine(chunk);
+        text.Append(coreText);
+        var references=string.Join("\n",selected.Select(e=>e.Title+"\n"+e.Content+"\n"+e.Sql+"\n"+e.Parameters+"\n"+e.Results))+"\n"+coreText+"\n"+recentHistory;
+        var referencedIds=Regex.Matches(references,@"[A-Za-z_][A-Za-z0-9_]{2,}").Select(m=>m.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var scoredObjects=(schema?.Data.Objects ?? []).Select(o=>new {Object=o,ExplicitRef=referencedIds.Contains(o.Name),Score=(referencedIds.Contains(o.Name)?200:0)+Score(o.Schema+" "+o.Name+" "+o.Description,terms)*4+
+            Score(string.Join(" ",o.Columns.Select(c=>c.Name+" "+c.Description)),terms)})
+            .Where(x=>x.Score>0).OrderByDescending(x=>x.ExplicitRef).ThenByDescending(x=>x.Score).ThenBy(x=>x.Object.Name).ToArray();
+        var explicitSeeds=scoredObjects.Where(x=>x.ExplicitRef).Take(6).Select(x=>x.Object).ToList();
+        foreach(var item in scoredObjects.Where(x=>!x.ExplicitRef).Select(x=>x.Object))
+        {
+            if(explicitSeeds.Count>=6) break;
+            explicitSeeds.Add(item);
+        }
+        var objects=ExpandWithForeignKeys(explicitSeeds,scoredObjects.ToDictionary(x=>Key(x.Object),x=>x.Score,StringComparer.OrdinalIgnoreCase),schema?.Data,12);
         text.AppendLine("\n## Ανάκτηση για την τρέχουσα ερώτηση\nΠαρακάτω υπάρχουν επιλεγμένες πηγές, όχι ολόκληρη η αποθηκευμένη βιβλιοθήκη. Η απουσία στοιχείου από αυτό το απόσπασμα δεν αποδεικνύει απουσία από τη βάση.");
         var includedEntries=new List<LibraryEntry>();
         foreach(var entry in selected)
@@ -109,6 +118,19 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
             {
                 if(!connections.TryGetValue(child,out var set)) connections[child]=set=new(StringComparer.OrdinalIgnoreCase);
                 set.Add(parent);
+            }
+        }
+        var byName=schema.Objects.GroupBy(o=>o.Name,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.First(),StringComparer.OrdinalIgnoreCase);
+        foreach(var seed in seeds.Where(s=>s.Kind=="VIEW" && !string.IsNullOrWhiteSpace(s.Definition)))
+        {
+            var seedKey=Key(seed);
+            foreach(Match m in Regex.Matches(seed.Definition!,@"[A-Za-z_][A-Za-z0-9_]{2,}"))
+            {
+                if(!byName.TryGetValue(m.Value,out var target)) continue;
+                var targetKey=Key(target);
+                if(seedKeys.Contains(targetKey)) continue;
+                if(!connections.TryGetValue(targetKey,out var set)) connections[targetKey]=set=new(StringComparer.OrdinalIgnoreCase);
+                set.Add(seedKey);
             }
         }
         var neighbors=connections.Select(kv=>new {Object=byKey[kv.Key],BridgeCount=kv.Value.Count,KeywordScore=baseScores.GetValueOrDefault(kv.Key,0)})
