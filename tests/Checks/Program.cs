@@ -1,0 +1,281 @@
+using ProductionAgent;
+using ProductionAgent.Server;
+using Microsoft.Extensions.Configuration;
+using System.IO.Compression;
+using System.Text.Json;
+
+var passed = 0;
+void Check(string name, Action action) { action(); Console.WriteLine("PASS " + name); passed++; }
+void Assert(bool condition) { if (!condition) throw new Exception("Assertion failed."); }
+void Reject(Action action) { try { action(); } catch (ArgumentException) { return; } throw new Exception("Expected rejection."); }
+var scope = new QueryScope(new DateOnly(2026, 12, 8), 4);
+Snapshot Sample() => new(scope, "Test", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, true, "Available",
+    [new("A", "A", "Item", "kg", 100)],
+    [new("L1", "ORDER-1", "A", "kg", 70), new("L2", "ORDER-2", "A", "kg", 60)], []);
+Report Report(Snapshot data, string op = "coverage") => Coverage.Calculate(Guid.NewGuid(), op, data, "test");
+Check("Aggregate demand without multiplying stock", () => { var row = Report(Sample()).Rows.Single(); Assert(row.Stock == 100 && row.Demand == 130 && row.Shortage == 30); Assert(row.Orders.Length == 2); });
+Check("Duplicate stock rows rejected", () => { var s = Sample(); s.Stocks.Add(s.Stocks[0]); Reject(() => Report(s)); });
+Check("Duplicate order lines rejected", () => { var s = Sample(); s.Demands.Add(s.Demands[0]); Reject(() => Report(s)); });
+Check("Different units never combined", () => { var s=Sample(); s.Stocks.Add(new("A","A","Item","pcs",5)); s.Demands.Add(new("L3","ORDER-3","A","pcs",5)); var r=Report(s); Assert(r.Rows.Count==2 && r.Rows.Single(x=>x.Unit=="pcs").Shortage==0); });
+Check("Missing stock is unknown, not zero", () => { var s=Sample(); s.Stocks.Clear(); var row=Report(s).Rows.Single(); Assert(row.Status=="unknown" && row.Stock is null && row.Shortage is null); });
+Check("SQL preview cannot claim coverage", () => { var s=Sample() with { CoverageReady=false }; var r=Report(s); Assert(!r.CoverageReady && r.Rows.Single().Demand is null && r.Rows.Single().Status=="unknown"); });
+Check("Exact equality is covered", () => { var s=Sample(); s.Stocks[0]=s.Stocks[0] with {Quantity=130}; Assert(Report(s).Rows.Single().Status=="covered"); });
+Check("Empty demand is not universal coverage", () => { var s=Sample(); s.Demands.Clear(); Assert(Report(s).Rows.Count==0); });
+Check("Negative stock increases shortage", () => { var s=Sample(); s.Stocks[0]=s.Stocks[0] with {Quantity=-5}; Assert(Report(s).Rows.Single().Shortage==135); });
+Check("Negative demand rejected", () => { var s=Sample(); s.Demands[0]=s.Demands[0] with {Quantity=-1}; Reject(()=>Report(s)); });
+Check("Stale retrieval rejected", () => Reject(()=>Report(Sample() with {RetrievedAt=DateTimeOffset.UtcNow.AddMinutes(-10)})));
+Check("Unknown source freshness disclosed", () => Assert(Report(Sample() with {SourceUpdatedAt=null}).Warnings.Any(x=>x.Contains("δεν είναι γνωστός"))));
+Check("Old source data disclosed", () => Assert(Report(Sample() with {SourceUpdatedAt=DateTimeOffset.UtcNow.AddHours(-2)}).Warnings.Any(x=>x.Contains("15 λεπτά"))));
+Check("Shortage filter omits covered items", () => { var s=Sample(); s.Stocks[0]=s.Stocks[0] with {Quantity=130}; Assert(Report(s,"shortages").Rows.Count==0); });
+Check("Broker enforces claim and lease; duplicate delivery blocked", () => {var b=new JobBroker();var p=b.Add("coverage",scope);Assert(!b.Complete(p.Job.Id,new(p.Job.Lease,Sample(),null)));var claimed=b.Claim()!;Assert(!b.Complete(claimed.Id,new(Guid.NewGuid(),Sample(),null)));Assert(b.Complete(claimed.Id,new(claimed.Lease,Sample(),null)));Assert(!b.Complete(claimed.Id,new(claimed.Lease,Sample(),null)));Assert(p.Result.IsCompletedSuccessfully);});
+Check("Broker rejects cross-scope result", () => {var b=new JobBroker();var p=b.Add("coverage",scope);var job=b.Claim()!;Reject(()=>b.Complete(job.Id,new(job.Lease,Sample() with {Scope=scope with {StoreId=210}},null)));});
+Check("Queue bounded", () => {var b=new JobBroker();for(var i=0;i<30;i++)b.Add("stock",scope);try{b.Add("stock",scope);}catch(InvalidOperationException){return;}throw new Exception("Queue should reject overflow");});
+var knowledgeText = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, CompanyKnowledge.RelativePath)) + "\n\n" + QueryCatalog.AsMarkdown();
+var knowledge = CompanyKnowledge.Parse(knowledgeText);
+Check("Knowledge preserves all supplied mappings", () => {
+    Assert(knowledge.Documents.Length == 6);
+    Assert(knowledge.Documents.Single(x=>x.Code=="8054").Description=="ΕΝΤΟΛΗ ΦΟΡΤΩΣΗΣ ΡΑΜΠΑ ΕΝΔΟΔΙΑΚΙΝΗΣΗΣ ΤΥΠ");
+    Assert(knowledge.Documents.Count(x=>x.StoreId==1)==4);
+    Assert(knowledge.Documents.Single(x=>x.Code=="9395").StoreId==4);
+    Assert(knowledge.Documents.Single(x=>x.Code=="9495").StoreId==6);
+    Assert(!knowledge.Documents.Any(x=>x.StoreId is 7 or 8));
+});
+void RejectKnowledge(string markdown) {try{CompanyKnowledge.Parse(markdown);}catch(InvalidDataException){return;}throw new Exception("Expected invalid knowledge rejection.");}
+Check("Duplicate document codes rejected",()=>RejectKnowledge(knowledgeText.Replace("| 9495 |","| 9395 |")));
+Check("Unknown warehouse mapping rejected",()=>RejectKnowledge(knowledgeText.Replace("| 9495 | 3-495-PDA | (ΑΘΗ) ΠΑΡΑΓΓΕΛΙΑ ΑΠΟ ΦΟΡΗΤΗ ΣΥΣΚΕΥΗ | ΑΘΗΝΑ |","| 9495 | 3-495-PDA | (ΑΘΗ) ΠΑΡΑΓΓΕΛΙΑ ΑΠΟ ΦΟΡΗΤΗ ΣΥΣΚΕΥΗ | UNKNOWN |")));
+Check("Knowledge revision changes when facts change",()=>Assert(CompanyKnowledge.Parse(knowledgeText+"\nΝέο στοιχείο.\n").Revision!=knowledge.Revision));
+var aiConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{["AI:ApiKey"]="test-only",["AI:Model"]="mock-model"}).Build();
+Check("AI request includes current Markdown; grounded knowledge answer accepted",()=>{
+    var factory=new FakeAiClients(async request=>{
+        using var payload=JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+        var sent=payload.RootElement.GetProperty("input").GetString()!;
+        using var input=JsonDocument.Parse(sent);
+        Assert(input.RootElement.GetProperty("knowledgeMarkdown").GetString()==knowledgeText);
+        Assert(!payload.RootElement.GetProperty("store").GetBoolean());
+        return FakeAiClients.Response(new {operation="knowledge",answer="Ο κωδικός 9395 αφορά τη ΘΕΣΣΑΛΟΝΙΚΗ, χώρο 4.",evidence=new[]{"Ο κωδικός 9395 αντιστοιχεί στη ΘΕΣΣΑΛΟΝΙΚΗ, αποθηκευτικό χώρο 4."}});
+    });
+    var result=new IntentRouter(aiConfig,factory).Route(new("Τι είναι το 9395;",scope.Date,4,null),knowledge,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(result.Operation=="knowledge" && result.Evidence.Length==1);
+});
+Check("Fabricated AI source excerpt rejected",()=>{
+    var factory=new FakeAiClients(_=>Task.FromResult(FakeAiClients.Response(new {operation="knowledge",answer="Υπάρχουν 200 κιλά.",evidence=new[]{"Υπάρχουν 200 κιλά διαθέσιμα."}})));
+    try {new IntentRouter(aiConfig,factory).Route(new("Ερώτηση",scope.Date,4,null),knowledge,CancellationToken.None).GetAwaiter().GetResult();}
+    catch(InvalidOperationException){return;}
+    throw new Exception("Ungrounded source must not be accepted.");
+});
+Check("AI operational route remains separate from reference answers",()=>{
+    var factory=new FakeAiClients(_=>Task.FromResult(FakeAiClients.Response(new {operation="coverage",answer="",evidence=Array.Empty<string>()})));
+    var result=new IntentRouter(aiConfig,factory).Route(new("Επάρκεια;",scope.Date,4,null),knowledge,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(result.Operation=="coverage" && result.Answer=="");
+});
+
+Check("Saved SELECT supports CTE and detects only real parameters",()=>{
+    var names=SavedQueryPolicy.Validate("WITH a AS (SELECT @StoreId AS n) SELECT n, '@fake' AS literal FROM a -- @ignored");
+    Assert(names.SequenceEqual(new[]{"@StoreId"}));
+});
+Check("Saved SQL rejects writes, batches, external access and side effects",()=>{
+    foreach(var sql in new[]{"DELETE FROM COMITEMS","SELECT 1; DELETE FROM COMITEMS","SELECT * INTO copied FROM COMITEMS","SELECT NEXT VALUE FOR seq","SELECT * FROM other.dbo.COMITEMS","SELECT * FROM OPENQUERY(remote, 'SELECT 1')","SELECT @x=1","SELECT dbo.customFn()","EXEC procname"})
+    { try {SavedQueryPolicy.Validate(sql);} catch(ArgumentException) {continue;} throw new Exception("Accepted: "+sql); }
+});
+Check("Saved SQL requires exact parameter bindings",()=>{
+    SavedQueryPolicy.ValidateValues("SELECT @StoreId, @ItemId",new(){["@ItemId"]="A' OR 1=1 --"});
+    try{SavedQueryPolicy.ValidateValues("SELECT @ItemId",new());}catch(ArgumentException){return;}throw new Exception("Missing value accepted");
+});
+Check("AI can select only registered saved query with values",()=>{
+    var entry=new LibraryEntry(Guid.NewGuid(),"query","Item lookup","Lookup item","SELECT @ItemId AS Code","@ItemId item code","Code","","Test",DateTimeOffset.UtcNow,true);
+    var id="user-"+entry.Id.ToString("N");
+    var factory=new FakeAiClients(_=>Task.FromResult(FakeAiClients.Response(new {operation=id,answer="",evidence=Array.Empty<string>(),parameters=new[]{new {name="@ItemId",value="ABC"}}})));
+    var result=new IntentRouter(aiConfig,factory).Route(new("Κωδικός ABC",scope.Date,4,null),knowledge,CancellationToken.None,[entry]).GetAwaiter().GetResult();
+    Assert(result.Operation==id && result.Parameters!["@ItemId"]=="ABC");
+});
+Check("Generic query results preserve scope and version",()=>{
+    var b=new JobBroker();var query=new SavedQuery("user-test","Test","SELECT 1","rev",new());var pending=b.Add("saved-query",scope,query);var job=b.Claim()!;
+    var table=new QueryTable(scope,query.Id,"rev",DateTimeOffset.UtcNow,["Value"],["int"],new(){new[]{"1"}});
+    Reject(()=>b.Complete(job.Id,new(job.Lease,null,null,table with {Revision="wrong"})));
+    Assert(b.Complete(job.Id,new(job.Lease,null,null,table)));
+});
+
+
+Check("AI summary receives exact SQL result including null and decimal text",()=>{
+    var entry=new LibraryEntry(Guid.NewGuid(),"query","Totals","Total quantity in kg","SELECT 1","","kg","No coverage inference","Test",DateTimeOffset.UtcNow,true);
+    var table=new QueryTable(scope,"user-test","rev",DateTimeOffset.UtcNow,["Quantity","Missing"],["decimal","int"],new(){new string?[]{"12.50",null}});
+    var factory=new FakeAiClients(async request=>{
+        using var payload=JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+        using var input=JsonDocument.Parse(payload.RootElement.GetProperty("input").GetString()!);
+        var rows=input.RootElement.GetProperty("result").GetProperty("Rows");
+        Assert(rows[0][0].GetString()=="12.50" && rows[0][1].ValueKind==JsonValueKind.Null);
+        return FakeAiClients.Response(new {operation="knowledge",answer="test",evidence=Array.Empty<string>()});
+    });
+    var answer=new QueryAnswer(aiConfig,factory).Summarize("Ποσότητα;",entry,table,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(answer.Length>0);
+});
+
+Check("Same database qualified COMITEMS SELECT is accepted without rewriting",()=>{
+    const string sql="SELECT [BZID], [BZCODE], [BZDESC] FROM [OdyKasidis24_db].[dbo].[COMITEMS]";
+    Assert(SavedQueryPolicy.Validate(sql).Length==0);
+    Assert(SavedQueryPolicy.Validate("SELECT * FROM [odykasidis24_DB].[dbo].[COMITEMS]").Length==0);
+    Assert(SavedQueryPolicy.Validate("SELECT * FROM [dbo].[COMITEMS]").Length==0);
+    foreach(var other in new[]{"SELECT * FROM [OtherDb].[dbo].[COMITEMS]", "SELECT * FROM [Server].[OdyKasidis24_db].[dbo].[COMITEMS]"})
+    { try { SavedQueryPolicy.Validate(other); } catch(ArgumentException) {continue;} throw new Exception("Cross database/server accepted"); }
+    try {SavedQueryPolicy.Validate(sql,"DifferentConnectorDatabase");} catch(ArgumentException) {return;} throw new Exception("Connector database mismatch accepted");
+});
+Check("Wide item queries fit the result contract",()=>{
+    var b=new JobBroker();var q=new SavedQuery("items","Items","SELECT * FROM dbo.COMITEMS","rev",new());
+    var pending=b.Add("saved-query",scope,q);var job=b.Claim()!;
+    var columns=Enumerable.Range(1,200).Select(i=>"Column"+i).ToArray();
+    var table=new QueryTable(scope,q.Id,q.Revision,DateTimeOffset.UtcNow,columns,columns.Select(_=>"int").ToArray(),new(){columns.Select(_=>(string?)"1").ToArray()});
+    Assert(b.Complete(job.Id,new(job.Lease,null,null,table)));
+});
+
+var schemaExample="SELECT [BZID], [BZCOMPID], [BZCODE], [BZDESC], [BZITEMISSET], [BZISPACKITEM] FROM [OdyKasidis24_db].[dbo].[COMITEMS]";
+var knownSchema=GeneratedQueryPolicy.Discover([schemaExample]);
+var descriptionValues=new Dictionary<string,string>{["@Description"]="%σετ συσκευασιας%"};
+Check("Generated description search uses known columns and enforced company scope",()=>{
+    Assert(knownSchema.Length==1 && knownSchema[0].Columns.Contains("BZDESC"));
+    var sql=GeneratedQueryPolicy.Prepare("SELECT i.BZCODE, i.BZDESC FROM dbo.COMITEMS AS i WHERE i.BZDESC COLLATE Greek_CI_AI LIKE @Description OR i.BZID=1 ORDER BY i.BZCODE",knownSchema,descriptionValues);
+    Assert(sql.Contains("@CompanyId") && sql.Contains("AND") && sql.Contains("Greek_CI_AI"));
+    Assert(GeneratedQueryPolicy.Prepare(sql,knownSchema,descriptionValues,requireCompanyScope:true)==sql);
+});
+Check("Generated SQL rejects unknown tables, columns, unsafe joins and writes",()=>{
+    foreach(var sql in new[]{"SELECT BZCODE FROM dbo.COMCUSTOMER", "SELECT Password FROM dbo.COMITEMS", "SELECT * FROM dbo.COMITEMS", "SELECT a.BZCODE FROM dbo.COMITEMS a CROSS JOIN dbo.COMITEMS b", "SELECT a.BZCODE FROM dbo.COMITEMS a RIGHT JOIN dbo.COMITEMS b ON a.BZID=b.BZID", "SELECT a.BZCODE FROM dbo.COMITEMS a, dbo.COMITEMS b", "SELECT BZCODE FROM dbo.COMITEMS a JOIN dbo.COMITEMS b ON a.BZID=b.BZID", "SELECT COMITEMS.BZCODE FROM dbo.COMITEMS JOIN dbo.COMITEMS ON COMITEMS.BZID=COMITEMS.BZID", "SELECT BZCODE FROM dbo.COMITEMS; DELETE FROM dbo.COMITEMS", "SELECT BZCODE FROM dbo.COMITEMS WHERE BZID IN (SELECT BZID FROM dbo.COMITEMS)"})
+    { try{GeneratedQueryPolicy.Prepare(sql,knownSchema,new());}catch(ArgumentException){continue;}throw new Exception("Unexpected generated SQL acceptance: "+sql); }
+});
+Check("Connector rejects generated query without mandatory scope",()=>{
+    try{GeneratedQueryPolicy.Prepare("SELECT BZCODE FROM dbo.COMITEMS",knownSchema,new(),requireCompanyScope:true);}catch(ArgumentException){return;}throw new Exception("Missing company scope accepted");
+});
+Check("AI generates a bound description search from supplied examples",()=>{
+    var entry=new LibraryEntry(Guid.NewGuid(),"query","Είδη","Κατάλογος ειδών",schemaExample,"","","","Test",DateTimeOffset.UtcNow,true);
+    var factory=new FakeAiClients(async request=>{
+        using var payload=JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+        using var input=JsonDocument.Parse(payload.RootElement.GetProperty("input").GetString()!);
+        Assert(input.RootElement.GetProperty("knownSchema")[0].GetProperty("Name").GetString()=="COMITEMS");
+        return FakeAiClients.Response(new {operation="generated-query",answer="",evidence=Array.Empty<string>(),parameters=new[]{new {name="@Description",value="%σετ συσκευασιας%"}},sql="SELECT BZCODE, BZDESC FROM dbo.COMITEMS WHERE BZDESC COLLATE Greek_CI_AI LIKE @Description"});
+    });
+    var result=new IntentRouter(aiConfig,factory).Route(new("Φέρε είδη σετ συσκευασίας",scope.Date,4,null),knowledge,CancellationToken.None,[entry]).GetAwaiter().GetResult();
+    Assert(result.Operation=="generated-query" && result.Sql!.Contains("@CompanyId") && result.Parameters!["@Description"].Contains("σετ"));
+});
+
+var schemaFixture=new DatabaseSchema(SavedQueryPolicy.DatabaseName,DateTimeOffset.UtcNow,true,[new SchemaObject("dbo","vPackingItems","VIEW","Packaging item catalog",[new SchemaColumn("BZCOMPID","int",false,0,"Company"),new SchemaColumn("BZCODE","nvarchar(30)",false,0,"Item code"),new SchemaColumn("BZDESC","nvarchar(100)",true,0,"Description")],"CREATE VIEW dbo.vPackingItems AS SELECT BZCOMPID,BZCODE,BZDESC FROM dbo.COMITEMS")],[],[]);
+var testDirectory=Path.Combine(Path.GetTempPath(),"production-schema-check-"+Guid.NewGuid().ToString("N"));
+var libraryConfig=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{["Knowledge:Directory"]=testDirectory}).Build();
+var testEnvironment=new TestEnvironment();
+var persistentSchema=new SchemaCatalog(testEnvironment,libraryConfig);
+Check("Schema with view definition survives restart and rejects partial replacements",()=>{
+    var saved=persistentSchema.Save(schemaFixture).GetAwaiter().GetResult();
+    var after=new SchemaCatalog(testEnvironment,libraryConfig).Read().GetAwaiter().GetResult();
+    Assert(after!.Revision==saved.Revision && after.Data.Objects[0].Definition!.Contains("CREATE VIEW"));
+    try{persistentSchema.Save(schemaFixture with {FullVisibility=false}).GetAwaiter().GetResult();}catch(ArgumentException){Assert(persistentSchema.Read().GetAwaiter().GetResult()!.Revision==saved.Revision);return;}throw new Exception("Partial schema accepted");
+});
+var largeLibrary=new KnowledgeLibrary(testEnvironment,libraryConfig);
+Check("Library persists more than 100 entries and 48000 characters",()=>{
+    var revision="empty";
+    for(var i=0;i<105;i++)
+    {
+        var snapshot=largeLibrary.Save(new(Guid.NewGuid(),"knowledge","Record "+i,i==104?"Ειδική γνώση μάνγκο":new string('x',550),null,null,null,null,"test",revision),CancellationToken.None).GetAwaiter().GetResult();revision=snapshot.Revision;
+    }
+    var loaded=new KnowledgeLibrary(testEnvironment,libraryConfig).Read().GetAwaiter().GetResult();Assert(loaded.Entries.Length==105 && loaded.Markdown.Length>48000);
+    var combined=new CompanyKnowledge(testEnvironment,largeLibrary).Read().GetAwaiter().GetResult();Assert(combined.Markdown.Length>48000);
+});
+Check("Retrieval selects late knowledge and synchronized view without examples",()=>{
+    var service=new KnowledgeRetrieval(libraryConfig,new FakeAiClients(_=>throw new Exception("No AI needed")));
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+    var context=service.Select("μάνγκο vPackingItems",core,largeLibrary.Read().GetAwaiter().GetResult(),persistentSchema.Read().GetAwaiter().GetResult(),CancellationToken.None,false).GetAwaiter().GetResult();
+    Assert(context.Knowledge.Markdown.Contains("Ειδική γνώση μάνγκο"));
+    Assert(context.Knowledge.Markdown.Length<=KnowledgeRetrieval.ContextBudget);
+    Assert(context.Schema.Any(t=>t.Name=="vPackingItems"));
+    var query=GeneratedQueryPolicy.Prepare("SELECT BZCODE,BZDESC FROM dbo.vPackingItems",context.Schema,new());Assert(query.Contains("@CompanyId"));
+});
+
+var joinSchema = new KnownTable[]
+{
+    new("dbo", "CMPTRADES", ["BZID", "BZCOMPID", "BZDATE", "BZSECTION"]),
+    new("dbo", "COMCUSTITEMTRADELINES", ["BZID", "BZCOMPID", "BZTRADEID", "BZITEMID", "BZQTY"]),
+    new("dbo", "COMITEMS", ["BZID", "BZCOMPID", "BZCODE", "BZDESC"])
+};
+var joinRelations = new SchemaRelation[]
+{
+    new("FK_LINES_TRADES", "dbo", "COMCUSTITEMTRADELINES", "BZTRADEID", "dbo", "CMPTRADES", "BZID", 1),
+    new("FK_LINES_ITEMS", "dbo", "COMCUSTITEMTRADELINES", "BZITEMID", "dbo", "COMITEMS", "BZID", 1)
+};
+Check("Generated JOIN enforces company scope on every joined table and keeps LEFT JOIN scope in ON",()=>{
+    var innerSql=GeneratedQueryPolicy.Prepare("SELECT t.BZDATE, i.BZCODE, SUM(l.BZQTY) AS TotalQty FROM dbo.CMPTRADES t INNER JOIN dbo.COMCUSTITEMTRADELINES l ON l.BZTRADEID=t.BZID INNER JOIN dbo.COMITEMS i ON i.BZID=l.BZITEMID WHERE t.BZSECTION=19 OR t.BZDATE=@Date GROUP BY t.BZDATE, i.BZCODE ORDER BY TotalQty DESC",joinSchema,new());
+    Assert(innerSql.Contains("[t].[BZCOMPID] = @CompanyId") && innerSql.Contains("[l].[BZCOMPID] = @CompanyId") && innerSql.Contains("[i].[BZCOMPID] = @CompanyId"));
+    Assert(GeneratedQueryPolicy.Prepare(innerSql,joinSchema,new(),requireCompanyScope:true)==innerSql);
+    var leftSql=GeneratedQueryPolicy.Prepare("SELECT i.BZCODE, l.BZQTY FROM dbo.COMITEMS i LEFT JOIN dbo.COMCUSTITEMTRADELINES l ON l.BZITEMID=i.BZID",joinSchema,new());
+    var wherePos=leftSql.IndexOf("WHERE",StringComparison.OrdinalIgnoreCase);
+    var onScopePos=leftSql.IndexOf("[l].[BZCOMPID] = @CompanyId",StringComparison.OrdinalIgnoreCase);
+    Assert(onScopePos>0 && wherePos>onScopePos);
+    Assert(GeneratedQueryPolicy.Prepare(leftSql,joinSchema,new(),requireCompanyScope:true)==leftSql);
+    Reject(()=>GeneratedQueryPolicy.Prepare("SELECT t.BZDATE, l.BZQTY FROM dbo.CMPTRADES t INNER JOIN dbo.COMCUSTITEMTRADELINES l ON l.BZTRADEID=t.BZID WHERE t.BZCOMPID=@CompanyId",joinSchema,new(),requireCompanyScope:true));
+});
+Check("FindUnverifiedJoins distinguishes FK-backed joins from unverified joins",()=>{
+    Assert(GeneratedQueryPolicy.FindUnverifiedJoins("SELECT t.BZDATE, i.BZCODE FROM dbo.CMPTRADES t INNER JOIN dbo.COMCUSTITEMTRADELINES l ON l.BZTRADEID=t.BZID INNER JOIN dbo.COMITEMS i ON i.BZID=l.BZITEMID",joinRelations).Length==0);
+    Assert(GeneratedQueryPolicy.FindUnverifiedJoins("SELECT t.BZDATE, i.BZCODE FROM dbo.CMPTRADES t INNER JOIN dbo.COMITEMS i ON i.BZID=t.BZID",joinRelations).Length==1);
+});
+Check("Retrieval expands seed tables across FK bridge tables for JOINs",()=>{
+    var multiSchema=new DatabaseSchema(SavedQueryPolicy.DatabaseName,DateTimeOffset.UtcNow,true,[
+        new SchemaObject("dbo","CMPTRADES","TABLE","Trade headers",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCOMPID","int",false,0,""),new SchemaColumn("BZDATE","datetime",false,0,""),new SchemaColumn("BZSECTION","int",false,0,"")],null),
+        new SchemaObject("dbo","COMCUSTITEMTRADELINES","TABLE","Trade lines",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCOMPID","int",false,0,""),new SchemaColumn("BZTRADEID","int",false,0,""),new SchemaColumn("BZITEMID","int",false,0,""),new SchemaColumn("BZQTY","decimal",false,0,"")],null),
+        new SchemaObject("dbo","COMITEMS","TABLE","Items",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCOMPID","int",false,0,""),new SchemaColumn("BZCODE","nvarchar(30)",false,0,""),new SchemaColumn("BZDESC","nvarchar(100)",true,0,"")],null)
+    ],joinRelations,[]);
+    var service=new KnowledgeRetrieval(libraryConfig,new FakeAiClients(_=>throw new Exception("No AI needed")));
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+    var context=service.Select("CMPTRADES COMITEMS",core,new("empty",[],""),new("rev1",multiSchema),CancellationToken.None,false).GetAwaiter().GetResult();
+    Assert(context.Schema.Any(t=>t.Name=="CMPTRADES") && context.Schema.Any(t=>t.Name=="COMITEMS") && context.Schema.Any(t=>t.Name=="COMCUSTITEMTRADELINES"));
+    Assert(context.Knowledge.Markdown.Contains("FK_LINES_TRADES") && context.Knowledge.Markdown.Contains("FK_LINES_ITEMS"));
+});
+Check("AI can generate multi-table JOIN query validated by GeneratedQueryPolicy",()=>{
+    var factory=new FakeAiClients(_=>Task.FromResult(FakeAiClients.Response(new {operation="generated-query",answer="",evidence=Array.Empty<string>(),parameters=Array.Empty<object>(),sql="SELECT t.BZDATE, i.BZCODE, SUM(l.BZQTY) AS TotalQty FROM dbo.CMPTRADES t INNER JOIN dbo.COMCUSTITEMTRADELINES l ON l.BZTRADEID=t.BZID INNER JOIN dbo.COMITEMS i ON i.BZID=l.BZITEMID WHERE t.BZDATE>=@From AND t.BZDATE<@To GROUP BY t.BZDATE, i.BZCODE"})));
+    var result=new IntentRouter(aiConfig,factory).Route(new("Ποσότητες ειδών στα παραστατικά σήμερα",scope.Date,4,null),knowledge,CancellationToken.None,[],joinSchema).GetAwaiter().GetResult();
+    Assert(result.Operation=="generated-query" && result.Sql!.Contains("INNER JOIN") && result.Sql.Contains("[l].[BZCOMPID] = @CompanyId"));
+});
+Check("AI parameter normalization handles missing @, case differences and echoed reserved params",()=>{
+    var factory=new FakeAiClients(_=>Task.FromResult(FakeAiClients.Response(new {operation="generated-query",answer="",evidence=Array.Empty<string>(),parameters=new[]{new {name="description",value="%σετ%"}, new {name="@CompanyId",value="1"}},sql="SELECT i.BZCODE FROM dbo.COMITEMS i WHERE i.BZDESC LIKE @Description"})));
+    var result=new IntentRouter(aiConfig,factory).Route(new("Είδη σετ",scope.Date,4,null),knowledge,CancellationToken.None,[],joinSchema).GetAwaiter().GetResult();
+    Assert(result.Operation=="generated-query" && result.Parameters!.ContainsKey("@Description") && result.Parameters["@Description"]=="%σετ%" && !result.Parameters.ContainsKey("@CompanyId"));
+});
+Check("Large query tables up to MaxResultChars are accepted and summarized safely",()=>{
+    var b=new JobBroker();var q=new SavedQuery("large","Large","SELECT 1","rev",new());var pending=b.Add("saved-query",scope,q);var job=b.Claim()!;
+    var rows=Enumerable.Range(1,2500).Select(i=>new string?[]{"R"+i,new string('Α',90)}).ToList();
+    var table=new QueryTable(scope,q.Id,q.Revision,DateTimeOffset.UtcNow,["Code","Description"],["varchar","varchar"],rows);
+    Assert(b.Complete(job.Id,new(job.Lease,null,null,table)));
+    var entry=new LibraryEntry(Guid.NewGuid(),"query","Recipes","List","SELECT 1","","","","Test",DateTimeOffset.UtcNow,true);
+    var factory=new FakeAiClients(async request=>{
+        using var payload=JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+        using var input=JsonDocument.Parse(payload.RootElement.GetProperty("input").GetString()!);
+        Assert(input.RootElement.GetProperty("totalRows").GetInt32()==2500);
+        Assert(input.RootElement.GetProperty("shownRowsInSummary").GetInt32()==QueryAnswer.SummaryRowLimit);
+        Assert(input.RootElement.GetProperty("truncatedForSummary").GetBoolean());
+        return FakeAiClients.Response(new {operation="knowledge",answer="Βρέθηκαν 2500 εγγραφές.",evidence=Array.Empty<string>()});
+    });
+    var summary=new QueryAnswer(aiConfig,factory).Summarize("Συνταγές;",entry,table,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(summary.Contains("2500"));
+});
+Check("ExcelExport builds valid .xlsx archive preserving text codes and numeric cells",()=>{
+    var bytes=ExcelExport.BuildXlsx(new("Συνταγές: [Test]",["RecipeCode","RecipeDescription","Qty"],["varchar","varchar","decimal"],[new string?[]{"8051.010","ΓΥΡΟΣ & ΣΕΤ\u0001","12.50"}]));
+    using var ms=new MemoryStream(bytes);
+    using var zip=new ZipArchive(ms,ZipArchiveMode.Read);
+    Assert(zip.GetEntry("[Content_Types].xml") is not null && zip.GetEntry("xl/workbook.xml") is not null && zip.GetEntry("xl/worksheets/sheet1.xml") is not null);
+    using var reader=new StreamReader(zip.GetEntry("xl/worksheets/sheet1.xml")!.Open());
+    var xml=reader.ReadToEnd();
+    Assert(xml.Contains("8051.010") && xml.Contains("ΓΥΡΟΣ &amp; ΣΕΤ") && xml.Contains("<v>12.5</v>"));
+});
+Check("Retrieval uses recent conversation history and IntentRouter supports conversation follow-ups",()=>{
+    var history=new ChatTurn[]{new("user","Θέλω συνταγές με σετ συσκευασίας"),new("assistant","Βρέθηκαν 2896 γραμμές.","SELECT DISTINCT b.BZCODE FROM dbo.PRDBOM b","query",2896,["BZCODE"],["8051.010"])};
+    var multiSchema=new DatabaseSchema(SavedQueryPolicy.DatabaseName,DateTimeOffset.UtcNow,true,[
+        new SchemaObject("dbo","PRDBOM","TABLE","Recipes",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCOMPID","smallint",false,0,""),new SchemaColumn("BZCODE","varchar(25)",false,0,"")],null)
+    ],[],[]);
+    var service=new KnowledgeRetrieval(libraryConfig,new FakeAiClients(_=>throw new Exception("No AI needed")));
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+    var context=service.Select("φέρε μόνο τις ενεργές",core,new("empty",[],""),new("rev1",multiSchema),CancellationToken.None,false,history).GetAwaiter().GetResult();
+    Assert(context.Schema.Any(t=>t.Name=="PRDBOM"));
+    var factory=new FakeAiClients(async request=>{
+        using var payload=JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+        using var input=JsonDocument.Parse(payload.RootElement.GetProperty("input").GetString()!);
+        Assert(input.RootElement.GetProperty("conversationHistory").GetArrayLength()==2);
+        return FakeAiClients.Response(new {operation="conversation",answer="Το προηγούμενο query έφερε 2.896 συνδυασμούς από το PRDBOM.",evidence=Array.Empty<string>(),parameters=Array.Empty<object>(),sql=""});
+    });
+    var decision=new IntentRouter(aiConfig,factory).Route(new("Εξήγησέ μου τι έφερες πριν",scope.Date,4,null,null,history),knowledge,CancellationToken.None,[],joinSchema).GetAwaiter().GetResult();
+    Assert(decision.Operation=="conversation" && decision.Answer.Contains("2.896"));
+});
+Console.WriteLine($"{passed} checks passed.");

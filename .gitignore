@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+.local/
+*.user
+appsettings.Local.json
+*.dpapi
+*.dpapi.tmp
+**/App_Data/
+deploy/
+*.pdb
+*.zip

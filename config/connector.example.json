@@ -1,0 +1,14 @@
+{
+  "Connector": {
+    "ServerUrl": "https://your-api.example.com",
+    "Key": "REPLACE_WITH_DISTINCT_RANDOM_CONNECTOR_KEY",
+    "Mode": "Sql",
+    "StoreIds": "1,4,6,7,8",
+    "AllowLocalHttp": false
+  },
+  "Sql": {
+    "ConnectionString": "Server=192.168.0.232;Database=OdyKasidis24_db;Integrated Security=true;Encrypt=true;TrustServerCertificate=false;",
+    "CompanyId": 0,
+    "FiscalYearId": 0
+  }
+}

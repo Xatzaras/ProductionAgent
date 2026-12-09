@@ -1,0 +1,30 @@
+-- Based on the supplied query. One row per item/counting unit, NOT per order line.
+-- Preview only: section 19 and document date do not establish open delivery demand.
+WITH RequestedItems AS (
+    SELECT DISTINCT l.BZITEMID, l.BZCNTUNITID
+    FROM CMPTRADES t
+    INNER JOIN COMCUSTITEMTRADELINES l ON l.BZTRADEID = t.BZID
+    WHERE t.BZSECTION = 19
+      AND t.BZCOMPID = @CompanyId AND t.BZFYEARID = @FiscalYearId
+      AND t.BZDATE >= @From AND t.BZDATE < @To
+      AND EXISTS (
+          SELECT 1 FROM COMCUSTITEMTRADES h
+          INNER JOIN COMCUSTOMER c ON c.BZID = h.BZTRADERID
+          WHERE h.BZTRADEID = t.BZID
+      )
+      AND EXISTS (SELECT 1 FROM COMCUSTDOCSERIES s WHERE s.BZCODEID = t.BZDOCSERID)
+), Balances AS (
+    SELECT b.BZITEMID, b.BZCNTUNITID,
+           ROUND(SUM(b.BZSUMIMPQTY - b.BZSUMEXPQTY), 6) AS Balance
+    FROM COMITEMBALANCESHEET b
+    INNER JOIN RequestedItems r ON r.BZITEMID = b.BZITEMID AND r.BZCNTUNITID = b.BZCNTUNITID
+    WHERE b.BZCOMPID = @CompanyId AND b.BZFYEARID = @FiscalYearId
+      AND b.BZSTOREID = @StoreId AND b.BZSIZEID = 0 AND b.BZCOLORITEMID = 0
+    GROUP BY b.BZITEMID, b.BZCNTUNITID
+)
+SELECT TOP (10001) r.BZITEMID, i.BZCODE, i.BZDESC, r.BZCNTUNITID,
+       ISNULL(b.Balance, 0) AS BZREMAIN
+FROM RequestedItems r
+INNER JOIN COMITEMS i ON i.BZID = r.BZITEMID
+LEFT JOIN Balances b ON b.BZITEMID = r.BZITEMID AND b.BZCNTUNITID = r.BZCNTUNITID
+ORDER BY i.BZCODE, r.BZCNTUNITID;

@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Microsoft.SqlServer.TransactSql.ScriptDom" Version="180.154.0" />
+    <EmbeddedResource Include="../Connector/Queries/*.sql;../Connector/Queries/*.md" LogicalName="ProductionAgent.Queries.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
