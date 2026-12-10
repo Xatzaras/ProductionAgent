@@ -10,6 +10,8 @@ namespace ProductionAgent.Server;
 public record RetrievedKnowledge(KnowledgeSnapshot Knowledge,LibraryEntry[] Queries,KnownTable[] Schema,int SelectedEntries,int SelectedObjects);
 public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory clients)
 {
+    private sealed record CachedGraph(string Revision,SchemaGraph Graph);
+    private CachedGraph? cachedGraph;
     // This bounds an individual model request, not the persisted library.
     public const int ContextBudget=64000;
     public static string Normalize(string value)=>new string(value.Normalize(NormalizationForm.FormD).Where(c=>CharUnicodeInfo.GetUnicodeCategory(c)!=UnicodeCategory.NonSpacingMark).ToArray()).ToLowerInvariant();
@@ -46,7 +48,8 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
             if(explicitSeeds.Count>=6) break;
             explicitSeeds.Add(item);
         }
-        var objects=ExpandWithForeignKeys(explicitSeeds,scoredObjects.ToDictionary(x=>Key(x.Object),x=>x.Score,StringComparer.OrdinalIgnoreCase),schema?.Data,12);
+        var graph=schema is null ? null : GetGraph(schema);
+        var objects=ExpandWithForeignKeys(explicitSeeds,scoredObjects.ToDictionary(x=>Key(x.Object),x=>x.Score,StringComparer.OrdinalIgnoreCase),schema?.Data,graph,12);
         text.AppendLine("\n## Ανάκτηση για την τρέχουσα ερώτηση\nΠαρακάτω υπάρχουν επιλεγμένες πηγές, όχι ολόκληρη η αποθηκευμένη βιβλιοθήκη. Η απουσία στοιχείου από αυτό το απόσπασμα δεν αποδεικνύει απουσία από τη βάση.");
         var includedEntries=new List<LibraryEntry>();
         foreach(var entry in selected)
@@ -75,7 +78,7 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
             if(text.Length+description.Length>ContextBudget)continue;
             text.AppendLine(description);includedObjects.Add(item);
         }
-        if(schema is not null)
+        if(schema is not null && graph is not null)
         {
             var includedKeys=includedObjects.Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var orderedRelations=schema.Data.Relations
@@ -89,6 +92,30 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
                 var line=$"FK {relation.Name}[{relation.Ordinal}]: {relation.ChildSchema}.{relation.ChildTable}.{relation.ChildColumn} → {relation.ParentSchema}.{relation.ParentTable}.{relation.ParentColumn}\n";
                 if(text.Length+line.Length>ContextBudget)break;text.Append(line);
             }
+            var viewJoinLines=graph.ViewJoins
+                .Select(e=>new {Edge=e,ChildIn=includedKeys.Contains(e.ChildSchema+"."+e.ChildTable),ParentIn=includedKeys.Contains(e.ParentSchema+"."+e.ParentTable)})
+                .Where(x=>x.ChildIn || x.ParentIn)
+                .OrderByDescending(x=>x.ChildIn && x.ParentIn)
+                .ThenBy(x=>x.Edge.ChildTable)
+                .Take(40);
+            foreach(var item in viewJoinLines)
+            {
+                var e=item.Edge;
+                var line=$"VIEW JOIN (από {e.Source}): {e.ChildSchema}.{e.ChildTable}.{e.ChildColumn} = {e.ParentSchema}.{e.ParentTable}.{e.ParentColumn}\n";
+                if(text.Length+line.Length>ContextBudget)break;text.Append(line);
+            }
+            var suggestedLines=graph.SuggestedJoins
+                .Select(e=>new {Edge=e,BothIn=includedKeys.Contains(e.ChildSchema+"."+e.ChildTable) && includedKeys.Contains(e.ParentSchema+"."+e.ParentTable),AnyIn=includedKeys.Contains(e.ChildSchema+"."+e.ChildTable) || includedKeys.Contains(e.ParentSchema+"."+e.ParentTable)})
+                .Where(x=>x.BothIn || x.AnyIn)
+                .OrderByDescending(x=>x.BothIn)
+                .ThenBy(x=>x.Edge.ChildTable)
+                .Take(40);
+            foreach(var item in suggestedLines)
+            {
+                var e=item.Edge;
+                var line=$"SUGGESTED JOIN ({e.Source}, χωρίς FK): {e.ChildSchema}.{e.ChildTable}.{e.ChildColumn} = {e.ParentSchema}.{e.ParentTable}.{e.ParentColumn}\n";
+                if(text.Length+line.Length>ContextBudget)break;text.Append(line);
+            }
         }
         var queries=includedEntries.Where(e=>e.Kind=="query"&&e.Executable).Take(6).ToArray();
         var known=includedObjects.Select(o=>new KnownTable(o.Schema,o.Name,o.Columns.Select(c=>c.Name).ToArray())).ToList();
@@ -97,28 +124,44 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
         return new(context,queries,known.ToArray(),includedEntries.Count,includedObjects.Count);
     }
 
+    private SchemaGraph GetGraph(SchemaSnapshot schema)
+    {
+        var current=Volatile.Read(ref cachedGraph);
+        if(current is not null && current.Revision==schema.Revision) return current.Graph;
+        var built=SchemaGraph.Build(schema.Data);
+        Volatile.Write(ref cachedGraph,new CachedGraph(schema.Revision,built));
+        return built;
+    }
+
     private static string Key(SchemaObject item)=>item.Schema+"."+item.Name;
-    private static SchemaObject[] ExpandWithForeignKeys(List<SchemaObject> seeds, Dictionary<string,int> baseScores, DatabaseSchema? schema, int maxObjects)
+    private static SchemaObject[] ExpandWithForeignKeys(List<SchemaObject> seeds, Dictionary<string,int> baseScores, DatabaseSchema? schema, SchemaGraph? graph, int maxObjects)
     {
         if(schema is null || seeds.Count==0 || seeds.Count>=maxObjects) return seeds.ToArray();
         var seedKeys=seeds.Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var byKey=schema.Objects.ToDictionary(Key,StringComparer.OrdinalIgnoreCase);
         var connections=new Dictionary<string,HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-        foreach(var relation in schema.Relations)
+        void AddEdge(string a, string b)
         {
-            var child=relation.ChildSchema+"."+relation.ChildTable;
-            var parent=relation.ParentSchema+"."+relation.ParentTable;
-            if(child.Equals(parent,StringComparison.OrdinalIgnoreCase)) continue;
-            if(seedKeys.Contains(child) && !seedKeys.Contains(parent) && byKey.ContainsKey(parent))
+            if(a.Equals(b,StringComparison.OrdinalIgnoreCase)) return;
+            if(seedKeys.Contains(a) && !seedKeys.Contains(b) && byKey.ContainsKey(b))
             {
-                if(!connections.TryGetValue(parent,out var set)) connections[parent]=set=new(StringComparer.OrdinalIgnoreCase);
-                set.Add(child);
+                if(!connections.TryGetValue(b,out var set)) connections[b]=set=new(StringComparer.OrdinalIgnoreCase);
+                set.Add(a);
             }
-            if(seedKeys.Contains(parent) && !seedKeys.Contains(child) && byKey.ContainsKey(child))
+            if(seedKeys.Contains(b) && !seedKeys.Contains(a) && byKey.ContainsKey(a))
             {
-                if(!connections.TryGetValue(child,out var set)) connections[child]=set=new(StringComparer.OrdinalIgnoreCase);
-                set.Add(parent);
+                if(!connections.TryGetValue(a,out var set)) connections[a]=set=new(StringComparer.OrdinalIgnoreCase);
+                set.Add(b);
             }
+        }
+        foreach(var relation in schema.Relations)
+            AddEdge(relation.ChildSchema+"."+relation.ChildTable, relation.ParentSchema+"."+relation.ParentTable);
+        if(graph is not null)
+        {
+            foreach(var edge in graph.ViewJoins)
+                AddEdge(edge.ChildSchema+"."+edge.ChildTable, edge.ParentSchema+"."+edge.ParentTable);
+            foreach(var edge in graph.SuggestedJoins)
+                AddEdge(edge.ChildSchema+"."+edge.ChildTable, edge.ParentSchema+"."+edge.ParentTable);
         }
         var byName=schema.Objects.GroupBy(o=>o.Name,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.First(),StringComparer.OrdinalIgnoreCase);
         foreach(var seed in seeds.Where(s=>s.Kind=="VIEW" && !string.IsNullOrWhiteSpace(s.Definition)))

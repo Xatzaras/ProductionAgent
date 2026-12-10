@@ -292,4 +292,22 @@ Check("Retrieval prioritizes views mentioned in knowledge notes and expands view
     Assert(context.Schema.Any(t=>t.Name=="BZSalesForLogOn"));
     Assert(context.Schema.Any(t=>t.Name=="COMITEMS"));
 });
+Check("SchemaGraph extracts View joins and infers PK/ID/Code joins without declared FKs",()=>{
+    var noFkSchema=new DatabaseSchema(SavedQueryPolicy.DatabaseName,DateTimeOffset.UtcNow,true,[
+        new SchemaObject("dbo","PRDTRADES","TABLE","Production headers",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCOMPID","smallint",false,0,""),new SchemaColumn("BZDATE","datetime",false,0,""),new SchemaColumn("BZBOMID","int",true,0,"")],null),
+        new SchemaObject("dbo","PRDTRADELINES","TABLE","Production lines",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZPRDTRADESID","int",false,0,""),new SchemaColumn("BZITEMID","int",false,0,"")],null),
+        new SchemaObject("dbo","PRDBOM","TABLE","BOM",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCODE","varchar(25)",false,0,"")],null),
+        new SchemaObject("dbo","COMITEMS","TABLE","Items",[new SchemaColumn("BZID","int",false,1,""),new SchemaColumn("BZCODE","varchar(25)",false,0,""),new SchemaColumn("BZDESC","varchar(100)",true,0,"")],null),
+        new SchemaObject("dbo","vProdHelper","VIEW","",[new SchemaColumn("BZCODE","varchar(25)",false,0,"")], "CREATE VIEW dbo.vProdHelper AS SELECT i.BZCODE FROM dbo.PRDTRADELINES l INNER JOIN dbo.COMITEMS i ON i.BZID = l.BZITEMID")
+    ],[],[]);
+    var graph=SchemaGraph.Build(noFkSchema);
+    Assert(graph.ViewJoins.Any(e=>e.ChildTable=="PRDTRADELINES" && e.ChildColumn=="BZITEMID" && e.ParentTable=="COMITEMS" && e.ParentColumn=="BZID" && e.Source=="vProdHelper"));
+    Assert(graph.SuggestedJoins.Any(e=>e.ChildTable=="PRDTRADELINES" && e.ChildColumn=="BZPRDTRADESID" && e.ParentTable=="PRDTRADES" && e.ParentColumn=="BZID"));
+    Assert(graph.SuggestedJoins.Any(e=>e.ChildTable=="PRDTRADES" && e.ChildColumn=="BZBOMID" && e.ParentTable=="PRDBOM" && e.ParentColumn=="BZID"));
+    var service=new KnowledgeRetrieval(libraryConfig,new FakeAiClients(_=>throw new Exception("No AI needed")));
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+    var context=service.Select("PRDTRADES",core,new("empty",[],""),new("no-fk-rev",noFkSchema),CancellationToken.None,false).GetAwaiter().GetResult();
+    Assert(context.Schema.Any(t=>t.Name=="PRDTRADELINES") && context.Schema.Any(t=>t.Name=="PRDBOM"));
+    Assert(context.Knowledge.Markdown.Contains("SUGGESTED JOIN") && context.Knowledge.Markdown.Contains("VIEW JOIN"));
+});
 Console.WriteLine($"{passed} checks passed.");
