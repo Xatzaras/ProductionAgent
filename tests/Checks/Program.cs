@@ -393,4 +393,13 @@ Check("SqlRetoucher generates aligned SSMS DECLARE scripts and rejects unsafe AI
     var retouched=goodAi.Retouch(req,CancellationToken.None).GetAwaiter().GetResult();
     Assert(retouched.UsedAi && retouched.Sql.StartsWith("DECLARE @CompanyId"));
 });
+Check("GeneratedQueryPolicy accepts multi-unit conditional SUM(CASE WHEN ...) pivot queries",()=>{
+    var known=new KnownTable[]{
+        new("dbo","CustSumItemOrdersRepView",["BZCOMPID","BZTRADEID","BZINVO","BZDATE","BZTRADER","BZITEMID","BZQUANTITY","BZCNTUNITSHORT","BZLINENUM"]),
+        new("dbo","COMITEMS",["BZID","BZCOMPID","BZCODE","BZDESC"])
+    };
+    const string sql="SELECT v.BZTRADEID, v.BZINVO, v.BZTRADER, i.BZCODE, i.BZDESC, SUM(CASE WHEN v.BZCNTUNITSHORT = @UnitKil THEN v.BZQUANTITY ELSE 0 END) AS QtyKil, SUM(CASE WHEN v.BZCNTUNITSHORT = @UnitTem THEN v.BZQUANTITY ELSE 0 END) AS QtyTem FROM dbo.CustSumItemOrdersRepView AS v INNER JOIN dbo.COMITEMS AS i ON i.BZID = v.BZITEMID WHERE v.BZCOMPID = @CompanyId AND i.BZCOMPID = @CompanyId GROUP BY v.BZTRADEID, v.BZINVO, v.BZTRADER, i.BZCODE, i.BZDESC";
+    var prepared=GeneratedQueryPolicy.Prepare(sql,known,new(){["@UnitKil"]="ΚΙΛ",["@UnitTem"]="ΤΕΜ"},requireCompanyScope:true);
+    Assert(prepared.Contains("QtyKil") && prepared.Contains("QtyTem") && prepared.Contains("GROUP BY"));
+});
 Console.WriteLine($"{passed} checks passed.");

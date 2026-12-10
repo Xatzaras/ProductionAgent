@@ -65,7 +65,62 @@
     return null;
   }
 
+  const isUnitColName = n => /(cntunit|munit|unitshort|\bunit\b|μοναδ|μ\.?μ\.?)/i.test(String(n || ''));
+  const isQtyColName = n => /(quant|qty|ποσοτ)/i.test(String(n || ''));
+  const isLineSeqColName = n => /(linenum|line_?no|\bseq\b|γραμμη)/i.test(String(n || ''));
+
+  function detectUnitSplitPreset(table) {
+    if (!table || !table.columns || !table.rows || !table.rows.length) return null;
+    const unitCandidates = [];
+    const qtyCandidates = [];
+    table.columns.forEach((name, idx) => {
+      if (!isNumericCol(table, idx) && isUnitColName(name)) unitCandidates.push({ name, idx });
+      else if (isNumericCol(table, idx) && isQtyColName(name)) qtyCandidates.push({ name, idx });
+    });
+    if (!unitCandidates.length) return null;
+    unitCandidates.sort((a, b) => Number(/id$/i.test(a.name)) - Number(/id$/i.test(b.name)));
+    const unitIdx = unitCandidates[0].idx;
+    let qtyIdx = qtyCandidates.length ? qtyCandidates[0].idx : -1;
+    if (qtyIdx < 0) {
+      qtyIdx = table.columns.findIndex((n, i) => i !== unitIdx && isNumericCol(table, i) && !/^bz.*id$|^id$/i.test(n.trim()));
+    }
+    if (qtyIdx < 0) return null;
+
+    const distinctUnits = new Set();
+    for (const r of table.rows) {
+      const v = r[unitIdx];
+      if (v !== null && v !== undefined && String(v).trim() !== '') distinctUnits.add(String(v).trim());
+      if (distinctUnits.size >= 2) break;
+    }
+    if (distinctUnits.size < 2) return null;
+
+    const rowCols = [];
+    table.columns.forEach((name, idx) => {
+      if (idx !== unitIdx && idx !== qtyIdx && !isLineSeqColName(name)) rowCols.push(idx);
+    });
+    if (!rowCols.length) return null;
+    return {
+      rows: rowCols,
+      cols: [unitIdx],
+      values: [{ col: qtyIdx, agg: 'SUM' }],
+      filterCol: -1,
+      filterText: '',
+      sortCol: -1,
+      sortDir: 'desc',
+      omitRowTotal: true
+    };
+  }
+
   function defaultState(table) {
+    const unitPreset = detectUnitSplitPreset(table);
+    if (unitPreset) {
+      return {
+        ...unitPreset,
+        rows: [...unitPreset.rows],
+        cols: [...unitPreset.cols],
+        values: unitPreset.values.map(v => ({ ...v }))
+      };
+    }
     const dims = [], meas = [];
     table.columns.forEach((name, idx) => {
       if (isNumericCol(table, idx)) {
@@ -81,7 +136,7 @@
     const values = meas.length
       ? [{ col: meas[0].idx, agg: 'SUM' }]
       : (table.columns.length ? [{ col: 0, agg: 'COUNT' }] : []);
-    return { rows, cols: [], values, filterCol: -1, filterText: '', sortCol: -1, sortDir: 'desc' };
+    return { rows, cols: [], values, filterCol: -1, filterText: '', sortCol: -1, sortDir: 'desc', omitRowTotal: false };
   }
 
   function computePivot(table, state) {
@@ -132,6 +187,8 @@
       ? [...colKeyMap.entries()].sort((a, b) => a[0].localeCompare(b[0], 'el')).map(([k, labels]) => ({ key: k, label: labels.join(' · ') }))
       : [{ key: '__all__', label: '' }];
     const hasSplitCols = colFields.length > 0;
+    const omitRowTotal = Boolean(state.omitRowTotal) || colFields.some(idx => isUnitColName(table.columns[idx]));
+    const showRowTotal = hasSplitCols && !omitRowTotal;
     const effectiveMeasures = measures.length ? measures : [];
 
     const headers = [], types = [];
@@ -147,7 +204,7 @@
         types.push('decimal');
       });
     });
-    if (hasSplitCols) {
+    if (showRowTotal) {
       effectiveMeasures.forEach(m => {
         headers.push(`Σύνολο · ${table.columns[m.col]} (${AGG_LABELS[m.agg]})`);
         types.push('decimal');
@@ -172,7 +229,7 @@
           raw.push(val === null ? null : String(Number(val.toFixed(6))));
         });
       });
-      if (hasSplitCols) {
+      if (showRowTotal) {
         effectiveMeasures.forEach((m, mi) => {
           const val = evalBucket(entry.rowTotal[mi], m.agg);
           display.push(formatAggValue(val, m.agg));
@@ -203,7 +260,7 @@
         totalRaw.push(val === null ? null : String(Number(val.toFixed(6))));
       });
     });
-    if (hasSplitCols) {
+    if (showRowTotal) {
       effectiveMeasures.forEach((m, mi) => {
         const val = evalBucket(overallTotals[mi], m.agg);
         totalDisplay.push(formatAggValue(val, m.agg));
@@ -464,6 +521,18 @@
 
     return {
       element: root,
+      setCompact(compact) {
+        builder.hidden = Boolean(compact);
+      },
+      applyPreset(preset) {
+        Object.assign(state, { ...preset, rows: [...preset.rows], cols: [...preset.cols], values: preset.values.map(v => ({ ...v })) });
+        filterColSelect.value = '-1';
+        filterInput.value = '';
+        renderAll();
+      },
+      getSummary() {
+        return `${currentPivot.groupCount} ομάδες από ${currentPivot.matchedCount} γραμμές`;
+      },
       getExportTable() {
         return {
           columns: currentPivot.headers,
@@ -474,5 +543,5 @@
     };
   }
 
-  global.OlapView = { create: createOlapView, computePivot, defaultState };
+  global.OlapView = { create: createOlapView, computePivot, defaultState, detectUnitSplitPreset };
 })(window);

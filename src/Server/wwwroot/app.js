@@ -144,7 +144,7 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
   const info=document.createElement('span');info.className='muted';
   const total=table.rows.length;
   const normalInfoText=()=>shownAll || total<=initialLimit ? `${total} εγγραφές` : `Εμφανίζονται οι πρώτες ${initialLimit} από ${total} γραμμές`;
-  let shownAll=total<=initialLimit, olapMode=false, olapInstance=null;
+  let shownAll=total<=initialLimit, viewMode='normal', olapInstance=null;
   info.textContent=normalInfoText();
   const actions=document.createElement('div');actions.className='query-actions';
   let showAllBtn=null;
@@ -153,39 +153,55 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
     actions.append(showAllBtn);
   }
   if(total>0 && window.OlapView){
+    const unitPreset=window.OlapView.detectUnitSplitPreset ? window.OlapView.detectUnitSplitPreset(table) : null;
+    let unitsBtn=null;
     const olapBtn=document.createElement('button');olapBtn.type='button';olapBtn.className='quiet olap-toggle-btn';olapBtn.textContent='Μετατροπή σε OLAP';
-    olapBtn.addEventListener('click',()=>{
-      olapMode=!olapMode;
-      if(olapMode){
-        if(!olapInstance) olapInstance=window.OlapView.create(table,tableWrapClass);
-        tableEl.replaceWith(olapInstance.element);
-        if(showAllBtn) showAllBtn.hidden=true;
-        info.textContent=`Δυναμικό OLAP · ${total} αρχικές εγγραφές`;
-        olapBtn.textContent='Προβολή κανονικού πίνακα';
-        olapBtn.classList.add('active-olap');
-      } else {
-        olapInstance.element.replaceWith(tableEl);
+    const setMode=next=>{
+      const currentEl=viewMode==='normal' ? tableEl : olapInstance.element;
+      if(next==='normal'){
+        if(olapInstance) olapInstance.element.replaceWith(tableEl);
+        viewMode='normal';
         if(showAllBtn && !shownAll) showAllBtn.hidden=false;
         info.textContent=normalInfoText();
-        olapBtn.textContent='Μετατροπή σε OLAP';
-        olapBtn.classList.remove('active-olap');
+        olapBtn.textContent='Μετατροπή σε OLAP'; olapBtn.classList.remove('active-olap');
+        if(unitsBtn){ unitsBtn.textContent='Μονάδες σε στήλες'; unitsBtn.classList.remove('active-olap'); }
+        return;
       }
-    });
+      if(!olapInstance) olapInstance=window.OlapView.create(table,tableWrapClass);
+      if(next==='units' && unitPreset) olapInstance.applyPreset(unitPreset);
+      olapInstance.setCompact(next==='units');
+      if(currentEl!==olapInstance.element) currentEl.replaceWith(olapInstance.element);
+      viewMode=next;
+      if(showAllBtn) showAllBtn.hidden=true;
+      info.textContent=next==='units' ? `Μονάδες σε στήλες · ${olapInstance.getSummary()}` : `Δυναμικό OLAP · ${total} αρχικές εγγραφές`;
+      olapBtn.textContent=next==='olap' ? 'Προβολή κανονικού πίνακα' : 'Μετατροπή σε OLAP';
+      olapBtn.classList.toggle('active-olap', next==='olap');
+      if(unitsBtn){
+        unitsBtn.textContent=next==='units' ? 'Κανονικές γραμμές' : 'Μονάδες σε στήλες';
+        unitsBtn.classList.toggle('active-olap', next==='units');
+      }
+    };
+    if(unitPreset){
+      unitsBtn=document.createElement('button');unitsBtn.type='button';unitsBtn.className='quiet olap-toggle-btn';unitsBtn.textContent='Μονάδες σε στήλες';
+      unitsBtn.addEventListener('click',()=>setMode(viewMode==='units'?'normal':'units'));
+      actions.append(unitsBtn);
+    }
+    olapBtn.addEventListener('click',()=>setMode(viewMode==='olap'?'normal':'olap'));
     actions.append(olapBtn);
   }
   if(total>0){
     const xlsxBtn=document.createElement('button');xlsxBtn.type='button';xlsxBtn.className='quiet';xlsxBtn.textContent='Εξαγωγή Excel (.xlsx)';
     xlsxBtn.addEventListener('click',async()=>{
       xlsxBtn.disabled=true;
-      const exportSrc=olapMode && olapInstance ? olapInstance.getExportTable() : table;
-      const exportTitle=olapMode ? `${title || 'Αποτελέσματα'} (OLAP)` : title;
+      const exportSrc=viewMode!=='normal' && olapInstance ? olapInstance.getExportTable() : table;
+      const exportTitle=viewMode!=='normal' ? `${title || 'Αποτελέσματα'} (OLAP)` : title;
       try{ await downloadExcel(exportSrc,exportTitle); }
       catch(e){ notice(e.message,'error'); }
       finally{ xlsxBtn.disabled=false; }
     });
     const csvBtn=document.createElement('button');csvBtn.type='button';csvBtn.className='quiet';csvBtn.textContent='CSV';
     csvBtn.addEventListener('click',()=>{
-      const exportSrc=olapMode && olapInstance ? olapInstance.getExportTable() : table;
+      const exportSrc=viewMode!=='normal' && olapInstance ? olapInstance.getExportTable() : table;
       downloadCsv(exportSrc);
     });
     actions.append(xlsxBtn,csvBtn);
