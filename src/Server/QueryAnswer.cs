@@ -3,7 +3,7 @@ using System.Text.Json;
 using ProductionAgent;
 
 namespace ProductionAgent.Server;
-public sealed class QueryAnswer(IConfiguration config, IHttpClientFactory clients)
+public sealed class QueryAnswer(IConfiguration config, IHttpClientFactory clients, AiUsageTracker? usage = null)
 {
     public const int SummaryRowLimit = 200;
     public const int SummaryCharLimit = 60000;
@@ -33,6 +33,7 @@ public sealed class QueryAnswer(IConfiguration config, IHttpClientFactory client
         });
         using var response=await http.SendAsync(message,ct);response.EnsureSuccessStatusCode();
         using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        usage?.RecordFromResponse(config["AI:Model"], json.RootElement);
         if(json.RootElement.GetProperty("status").GetString()!="completed") throw new HttpRequestException("Incomplete answer.");
         var text=string.Concat(json.RootElement.GetProperty("output").EnumerateArray().Where(x=>x.TryGetProperty("type",out var t)&&t.GetString()=="message")
             .SelectMany(x=>x.GetProperty("content").EnumerateArray()).Where(x=>x.GetProperty("type").GetString()=="output_text").Select(x=>x.GetProperty("text").GetString()));

@@ -36,7 +36,7 @@ public record SuggestedKnowledge(
 /// Infers a structured knowledge or reusable query entry from an executed SQL query and its conversation context.
 /// Uses the configured AI model when available and falls back deterministically to SQL AST and schema analysis.
 /// </summary>
-public sealed class QueryKnowledgeSuggester(IConfiguration config, IHttpClientFactory clients)
+public sealed class QueryKnowledgeSuggester(IConfiguration config, IHttpClientFactory clients, AiUsageTracker? usage = null)
 {
     public bool Enabled => !string.IsNullOrWhiteSpace(config["AI:ApiKey"]) && !string.IsNullOrWhiteSpace(config["AI:Model"]);
 
@@ -154,6 +154,7 @@ public sealed class QueryKnowledgeSuggester(IConfiguration config, IHttpClientFa
         using var response = await http.SendAsync(message, ct);
         response.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        usage?.RecordFromResponse(config["AI:Model"], json.RootElement);
         if (json.RootElement.GetProperty("status").GetString() != "completed")
             throw new HttpRequestException("Incomplete AI suggestion.");
 

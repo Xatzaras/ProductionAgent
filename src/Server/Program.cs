@@ -15,6 +15,8 @@ builder.Services.AddSingleton<QueryAnswer>();
 builder.Services.AddSingleton<SchemaCatalog>();
 builder.Services.AddSingleton<KnowledgeRetrieval>();
 builder.Services.AddSingleton<QueryKnowledgeSuggester>();
+builder.Services.AddSingleton<AiUsageTracker>();
+builder.Services.AddSingleton<SqlRetoucher>();
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
@@ -72,11 +74,12 @@ app.MapGet("/api/schema/markdown",async(SchemaCatalog catalog,HttpContext contex
     var snapshot=await catalog.Read(context.RequestAborted);
     return snapshot is null ? Results.NotFound(new{error="Δεν έχει συγχρονιστεί ακόμη το σχήμα."}) : Results.File(Encoding.UTF8.GetBytes(SchemaCatalog.Markdown(snapshot.Data)),"text/markdown; charset=utf-8","database-schema.md");
 });
-app.MapGet("/api/status", (JobBroker broker, IntentRouter router) => new
+app.MapGet("/api/status", (JobBroker broker, IntentRouter router, AiUsageTracker usage, IConfiguration cfg) => new
 {
     connectorLastSeen = broker.LastPoll,
     connected = broker.LastPoll is { } time && DateTimeOffset.UtcNow - time < TimeSpan.FromSeconds(15),
     aiEnabled = router.Enabled, storeId, stores,
+    aiUsage = usage.GetTodaySummary(router.Enabled ? cfg["AI:Model"] : null),
     today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTimeOffset.UtcNow, "Europe/Athens").DateTime)
 });
 app.MapGet("/api/connector/jobs/next", (JobBroker broker) =>
@@ -113,6 +116,11 @@ app.MapPost("/api/library/suggest", async (SuggestKnowledgeRequest request, Quer
     var core = await knowledge.ReadCore(context.RequestAborted);
     var currentSchema = await schemaCatalog.Read(context.RequestAborted);
     return Results.Ok(await suggester.Suggest(request, core, currentSchema, context.RequestAborted));
+}).RequireRateLimiting("write");
+app.MapPost("/api/sql/retouch", async (SqlRetouchRequest request, SqlRetoucher retoucher, HttpContext context) =>
+{
+    try { return Results.Ok(await retoucher.Retouch(request, context.RequestAborted)); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
 }).RequireRateLimiting("write");
 app.MapPost("/api/library", async (LibraryDraft draft, KnowledgeLibrary library, HttpContext context) =>
 {

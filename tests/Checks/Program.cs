@@ -353,4 +353,44 @@ Check("QueryKnowledgeSuggester infers tables, joins, parameters and falls back d
     var aiResult=aiSuggester.Suggest(req,core,null,CancellationToken.None).GetAwaiter().GetResult();
     Assert(aiResult.UsedAi && aiResult.Title=="Είδη με μονάδα μέτρησης (COMUNITS)" && aiResult.Content.Contains("BZMUNITID = BZID"));
 });
+Check("AiUsageTracker persists daily tokens and estimates USD cost from OpenAI usage payloads",()=>{
+    var usageDir=Path.Combine(testDirectory,"usage-test");
+    var usageCfg=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{["Usage:Directory"]=usageDir,["AI:Model"]="gpt-4.1-mini"}).Build();
+    var tracker=new AiUsageTracker(testEnvironment,usageCfg);
+    using var doc=JsonDocument.Parse("""{"status":"completed","usage":{"input_tokens":1000000,"input_tokens_details":{"cached_tokens":200000},"output_tokens":500000,"total_tokens":1500000}}""");
+    tracker.RecordFromResponse("gpt-4.1-mini",doc.RootElement);
+    var summary=tracker.GetTodaySummary("gpt-4.1-mini");
+    Assert(summary.Requests==1 && summary.InputTokens==1000000 && summary.CachedTokens==200000 && summary.OutputTokens==500000 && summary.TotalTokens==1500000);
+    // 800k uncached * $0.40/M + 200k cached * $0.10/M + 500k output * $1.60/M = $0.32 + $0.02 + $0.80 = $1.14
+    Assert(summary.PricingKnown && summary.EstimatedCostUsd==1.14m);
+    var reloaded=new AiUsageTracker(testEnvironment,usageCfg).GetTodaySummary("gpt-4.1-mini");
+    Assert(reloaded.TotalTokens==1500000 && reloaded.EstimatedCostUsd==1.14m);
+    using var stored=JsonDocument.Parse(File.ReadAllText(Path.Combine(usageDir,"daily-usage.json")));
+    var modelUsage=stored.RootElement[0].GetProperty("modelUsage")[0];
+    Assert(modelUsage.GetProperty("model").GetString()=="gpt-4.1-mini" && modelUsage.GetProperty("cachedTokens").GetInt64()==200000);
+    using var actualModel=JsonDocument.Parse("""{"model":"different-model","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}""");
+    tracker.RecordFromResponse("requested-model",actualModel.RootElement);
+    using var updated=JsonDocument.Parse(File.ReadAllText(Path.Combine(usageDir,"daily-usage.json")));
+    Assert(updated.RootElement[0].GetProperty("modelUsage").GetArrayLength()==2);
+    Assert(updated.RootElement[0].GetProperty("modelUsage")[1].GetProperty("model").GetString()=="different-model");
+});
+Check("SqlRetoucher generates aligned SSMS DECLARE scripts and rejects unsafe AI output",()=>{
+    const string sql="SELECT v.BZTRADEID, i.BZDESC FROM dbo.CustSumItemOrdersRepView AS v INNER JOIN dbo.COMITEMS AS i ON i.BZID = v.BZITEMID WHERE v.BZCOMPID = @CompanyId AND v.BZFYEARID = @FiscalYearId AND v.BZSTOREID = @AthensStoreId AND v.BZDATE >= @From AND v.BZDATE < @To AND i.BZDESC COLLATE Greek_CI_AI LIKE @Gyro";
+    var req=new SqlRetouchRequest(sql,new(){["@AthensStoreId"]="6",["@Gyro"]="%ΓΥΡΟ%"},"2026-12-10",6);
+    var offline=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>()).Build();
+    var det=new SqlRetoucher(offline,new FakeAiClients(_=>throw new Exception("No AI"))).Retouch(req,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(!det.UsedAi);
+    Assert(det.Sql.Contains("DECLARE @CompanyId") && det.Sql.Contains("DECLARE @FiscalYearId") && det.Sql.Contains("2026"));
+    Assert(det.Sql.Contains("DECLARE @AthensStoreId") && det.Sql.Contains("INT") && det.Sql.Contains("= 6;"));
+    Assert(det.Sql.Contains("DECLARE @From") && det.Sql.Contains("'2026-12-10'") && det.Sql.Contains("'2026-12-11'"));
+    Assert(det.Sql.Contains("N'%ΓΥΡΟ%'"));
+
+    var unsafeAi=new SqlRetoucher(aiConfig,new FakeAiClients(_=>Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK){Content=System.Net.Http.Json.JsonContent.Create(new{status="completed",output=new[]{new{type="message",content=new[]{new{type="output_text",text=JsonSerializer.Serialize(new{sql="DELETE FROM dbo.COMITEMS;"})}}}}})})));
+    var safeFallback=unsafeAi.Retouch(req,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(!safeFallback.UsedAi && !safeFallback.Sql.Contains("DELETE"));
+
+    var goodAi=new SqlRetoucher(aiConfig,new FakeAiClients(_=>Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK){Content=System.Net.Http.Json.JsonContent.Create(new{status="completed",output=new[]{new{type="message",content=new[]{new{type="output_text",text=JsonSerializer.Serialize(new{sql="DECLARE @CompanyId INT = 1;\nSELECT 1;"})}}}}})})));
+    var retouched=goodAi.Retouch(req,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(retouched.UsedAi && retouched.Sql.StartsWith("DECLARE @CompanyId"));
+});
 Console.WriteLine($"{passed} checks passed.");

@@ -6,7 +6,7 @@ namespace ProductionAgent.Server;
 
 public record AgentDecision(string Operation, string Answer, string[] Evidence, Dictionary<string,string>? Parameters = null, string? Sql = null, KnownTable[]? Schema = null);
 
-public sealed class IntentRouter(IConfiguration config, IHttpClientFactory clients)
+public sealed class IntentRouter(IConfiguration config, IHttpClientFactory clients, AiUsageTracker? usage = null)
 {
     public bool Enabled => !string.IsNullOrWhiteSpace(config["AI:ApiKey"]) && !string.IsNullOrWhiteSpace(config["AI:Model"]);
     public async Task<AgentDecision> Route(AskRequest request, KnowledgeSnapshot knowledge, CancellationToken ct, LibraryEntry[]? queries = null, KnownTable[]? knownSchema = null)
@@ -62,6 +62,7 @@ public sealed class IntentRouter(IConfiguration config, IHttpClientFactory clien
         using var response = await http.SendAsync(message, ct);
         if (!response.IsSuccessStatusCode) throw new HttpRequestException("Η υπηρεσία AI δεν απάντησε επιτυχώς. Χρησιμοποιήστε τις έτοιμες λειτουργίες.");
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        usage?.RecordFromResponse(config["AI:Model"], json.RootElement);
         if (json.RootElement.GetProperty("status").GetString() != "completed") throw new HttpRequestException("Το AI δεν ολοκλήρωσε την αναγνώριση ερωτήματος.");
         var text = string.Concat(json.RootElement.GetProperty("output").EnumerateArray()
             .Where(x => x.TryGetProperty("type", out var t) && t.GetString() == "message")

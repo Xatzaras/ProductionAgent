@@ -56,7 +56,23 @@ async function api(path, body) {
   if (!response.ok) { const err = new Error((response.status===404 && path.startsWith('/api/library') ? 'Η έκδοση του server δεν υποστηρίζει αποθήκευση γνώσης. Σταματήστε την εφαρμογή, εκτελέστε ξανά START.cmd και ανανεώστε με Ctrl+F5.' : data.error) || (response.status === 429 ? 'Πολλά αιτήματα. Περιμένετε ένα λεπτό.' : 'Αποτυχία επικοινωνίας ('+response.status+').')); Object.assign(err,{sql:data.sql,parameters:data.parameters,generated:data.generated,scope:data.scope,storeId:data.storeId}); throw err; }
   return data;
 }
-function setBusy(value) { busy = value; document.querySelectorAll('[data-operation]').forEach(x=>x.disabled=value); $('ask').disabled=value || !aiEnabled; $('date').disabled=value; $('store').disabled=value; $('logout').disabled=value || libraryBusy; if(window.NeuralFX) window.NeuralFX.setThinking(value); }
+const intFmt = v => new Intl.NumberFormat('el-GR', {maximumFractionDigits:0}).format(v || 0);
+function renderAiUsage(usage) {
+  if(!$('usage-tokens')) return;
+  if(!usage){ $('usage-tokens').textContent='—'; $('usage-cost').textContent='—'; $('usage-detail').textContent='Μη διαθέσιμο'; return; }
+  $('usage-tokens').textContent=intFmt(usage.totalTokens);
+  if(!usage.pricingKnown && usage.totalTokens>0){
+    $('usage-cost').textContent='Μη διαθ. τιμολόγιο';
+  } else {
+    const usd=Number(usage.estimatedCostUsd||0);
+    const digits=usd>0 && usd<0.001 ? 5 : 4;
+    $('usage-cost').textContent='$'+usd.toFixed(digits);
+  }
+  const parts=[`${intFmt(usage.requests)} κλήσεις`, `Είσ: ${intFmt(usage.inputTokens)}`, `Έξ: ${intFmt(usage.outputTokens)}`];
+  if(usage.model) parts.push(usage.model);
+  $('usage-detail').textContent=parts.join(' · ') + ' (εκτ. USD)';
+}
+function setBusy(value, animateNeural = value) { busy = value; document.querySelectorAll('[data-operation]').forEach(x=>x.disabled=value); $('ask').disabled=value || !aiEnabled; $('date').disabled=value; $('store').disabled=value; $('logout').disabled=value || libraryBusy; if(window.NeuralFX) window.NeuralFX.setThinking(animateNeural); }
 function setLibraryBusy(value) {
   libraryBusy=value;
   document.querySelectorAll('[data-library-action]').forEach(x=>x.disabled=value);
@@ -67,6 +83,7 @@ async function status(initial = false) {
   $('connection').textContent = data.connected ? 'Connector συνδεδεμένος' : 'Αναμονή connector';
   $('connection').className = 'badge'+(data.connected ? ' online' : '');
   $('ai-status').textContent = aiEnabled ? 'AI ενεργό · Αριθμητικοί έλεγχοι από C#' : 'AI μη ρυθμισμένο · Χρησιμοποιήστε τους έτοιμους ελέγχους';
+  renderAiUsage(data.aiUsage);
   $('ask').disabled = busy || !aiEnabled;
   $('question').disabled = !aiEnabled;
   stores = data.stores;
@@ -82,7 +99,7 @@ $('login-form').addEventListener('submit',async e=>{
     clearInterval(pollTimer); pollTimer=setInterval(()=>status().catch(()=>{ $('connection').textContent='Σύνδεση μη διαθέσιμη'; $('connection').className='badge'; }),8000);
   } catch(e) { token=''; notice(e.message); }
 });
-$('logout').addEventListener('click',()=>{ token=''; clearInterval(pollTimer); setView('production'); $('workspace').hidden=true; $('login').hidden=false; $('results').hidden=true; $('empty').hidden=false; $('rows').replaceChildren(); $('summary').textContent=''; $('warnings').replaceChildren(); $('metrics').replaceChildren(); $('provenance').textContent=''; $('question').value=''; $('knowledge-rows').replaceChildren(); $('knowledge-text').textContent=''; $('connection').textContent='Χωρίς σύνδεση'; $('connection').className='badge'; clearChatHistory(); notice(''); });
+$('logout').addEventListener('click',()=>{ token=''; clearInterval(pollTimer); setView('production'); $('workspace').hidden=true; $('login').hidden=false; $('results').hidden=true; $('empty').hidden=false; $('rows').replaceChildren(); $('summary').textContent=''; $('warnings').replaceChildren(); $('metrics').replaceChildren(); $('provenance').textContent=''; $('question').value=''; $('knowledge-rows').replaceChildren(); $('knowledge-text').textContent=''; $('connection').textContent='Χωρίς σύνδεση'; $('connection').className='badge'; renderAiUsage(null); $('usage-detail').textContent='Σύνδεση για προβολή κατανάλωσης'; clearChatHistory(); notice(''); });
 $('ask-form').addEventListener('submit',e=>{ e.preventDefault(); run(null); });
 $('question').addEventListener('keydown',e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); if(!busy && aiEnabled && $('question').value.trim()) run(null); } });
 $('clear-chat').addEventListener('click',()=>{ clearChatHistory(); $('results').hidden=true; $('empty').hidden=false; notice(''); });
@@ -329,9 +346,129 @@ function attachChatSaveAction(msg, data, turnContext) {
       statusEl.textContent=e.message; statusEl.hidden=false;
       saveBtn.disabled=false; saveBtn.textContent='Αποθήκευση στη γνώση ✦';
     } finally {
-      if(window.NeuralFX) window.NeuralFX.setThinking(busy);
+      if(window.NeuralFX) window.NeuralFX.setThinking(false);
+      status().catch(()=>{});
     }
   });
+}
+async function copyText(text) {
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    try{ await navigator.clipboard.writeText(text); return true; }catch{}
+  }
+  const ta=document.createElement('textarea');
+  ta.value=text; ta.setAttribute('readonly',''); ta.className='sr-copy';
+  document.body.append(ta); ta.select();
+  let ok=false; try{ ok=document.execCommand('copy'); }catch{}
+  ta.remove(); return ok;
+}
+function buildSsmsReadySql(sql, params, scope, storeId) {
+  const cleanSql=String(sql||'').replace(/\r\n/g,'\n').trim();
+  const body=cleanSql.endsWith(';') ? cleanSql : cleanSql+';';
+  const matches=cleanSql.match(/@[A-Za-z_][A-Za-z0-9_]*/g)||[];
+  const seen=[], seenLow=new Set();
+  for(const m of matches){ const low=m.toLowerCase(); if(!seenLow.has(low)){ seenLow.add(low); seen.push(m); } }
+  if(!seen.length) return body;
+
+  const priority=['@CompanyId','@FiscalYearId','@StoreId','@Date','@From','@To'];
+  const ordered=[
+    ...priority.map(p=>seen.find(x=>x.toLowerCase()===p.toLowerCase())).filter(Boolean),
+    ...seen.filter(x=>!priority.some(p=>p.toLowerCase()===x.toLowerCase()))
+  ];
+  const dateStr=scope || $('date')?.value || new Date().toISOString().slice(0,10);
+  const dObj=new Date(dateStr+'T00:00:00Z');
+  const nextDayStr=Number.isNaN(dObj.getTime()) ? dateStr : new Date(dObj.getTime()+86400000).toISOString().slice(0,10);
+  const yearNum=dateStr.slice(0,4) || String(new Date().getFullYear());
+  const storeNum=storeId ?? Number($('store')?.value || 1);
+  const paramEntries=Object.entries(params||{});
+  const getVal=name=>paramEntries.find(([k])=>k.toLowerCase()===name.toLowerCase())?.[1];
+
+  const rows=ordered.map(name=>{
+    const low=name.toLowerCase();
+    if(low==='@companyid') return {name,type:'INT',val:'1',comment:'Συμπλήρωσε το ID της εταιρείας σου'};
+    if(low==='@fiscalyearid') return {name,type:'INT',val:yearNum,comment:'Συμπλήρωσε το ID της χρήσης'};
+    if(low==='@storeid') return {name,type:'INT',val:String(storeNum),comment:''};
+    if(low==='@date') return {name,type:'DATETIME',val:`'${dateStr}'`,comment:''};
+    if(low==='@from') return {name,type:'DATETIME',val:`'${dateStr}'`,comment:'Ημερομηνία Από (συμπεριλαμβάνεται)'};
+    if(low==='@to') return {name,type:'DATETIME',val:`'${nextDayStr}'`,comment:'Ημερομηνία Έως (δεν συμπεριλαμβάνεται)'};
+    const raw=getVal(name);
+    if(raw===undefined || raw===null) return {name,type:'NVARCHAR(100)',val:"N''",comment:'Συμπλήρωσε τιμή'};
+    const t=String(raw).trim();
+    if(/^-?\d+$/.test(t) && (t==='0' || !t.startsWith('0')) && t.length<=9 && !/code/i.test(name)){
+      return {name,type:'INT',val:t,comment:''};
+    }
+    const size=Math.min(4000,Math.max(20,Math.ceil((t.length+10)/10)*10));
+    return {name,type:t.length>4000?'NVARCHAR(MAX)':`NVARCHAR(${size})`,val:`N'${t.replaceAll("'","''")}'`,comment:''};
+  });
+  const maxN=Math.max(14,...rows.map(r=>r.name.length+1));
+  const maxT=Math.max(12,...rows.map(r=>r.type.length));
+  const decls=rows.map(r=>{
+    const stmt=`DECLARE ${r.name.padEnd(maxN,' ')} ${r.type.padEnd(maxT,' ')} = ${r.val};`;
+    return r.comment ? `${stmt.padEnd(Math.max(stmt.length+1,54),' ')}-- ${r.comment}` : stmt;
+  });
+  return decls.join('\n')+'\n\n'+body;
+}
+function attachSqlCopyControls(details, data, preEl) {
+  const bar=document.createElement('div'); bar.className='sql-copy-bar';
+  const copySsmsBtn=document.createElement('button'); copySsmsBtn.type='button'; copySsmsBtn.className='quiet';
+  copySsmsBtn.textContent='Copy για SSMS';
+  const retouchBtn=document.createElement('button'); retouchBtn.type='button'; retouchBtn.className='quiet sql-retouch-btn';
+  retouchBtn.textContent='AI Retouch & Copy ✦';
+  const statusSpan=document.createElement('span'); statusSpan.className='sql-copy-status'; statusSpan.hidden=true;
+  let retouchedPre=null, manualCopyBtn=null, lastRetouched=null;
+
+  copySsmsBtn.addEventListener('click', async ()=>{
+    const script=buildSsmsReadySql(data.sql, data.parameters, data.scope, data.storeId);
+    const ok=await copyText(script);
+    statusSpan.textContent=ok ? 'Αντιγράφηκε έτοιμο για SSMS ✓' : 'Δεν ήταν δυνατή η αυτόματη αντιγραφή.';
+    statusSpan.hidden=false;
+  });
+
+  retouchBtn.addEventListener('click', async ()=>{
+    retouchBtn.disabled=true; copySsmsBtn.disabled=true; retouchBtn.textContent='AI Retouch…';
+    statusSpan.hidden=true;
+    if(window.NeuralFX) window.NeuralFX.setThinking(true);
+    try{
+      const res=await api('/api/sql/retouch', {
+        sql:data.sql,
+        parameters:data.parameters||{},
+        scope:data.scope || $('date')?.value || null,
+        storeId:data.storeId ?? Number($('store')?.value || 1)
+      });
+      lastRetouched=res.sql;
+      if(!retouchedPre){
+        retouchedPre=document.createElement('pre'); retouchedPre.className='sql-retouched-pre';
+        details.append(retouchedPre);
+      }
+      retouchedPre.textContent=res.sql;
+      const ok=await copyText(res.sql);
+      if(ok){
+        if(manualCopyBtn){ manualCopyBtn.remove(); manualCopyBtn=null; }
+        statusSpan.textContent=res.usedAi ? 'AI Retouch & Copy ολοκληρώθηκε ✓' : 'Μορφοποιήθηκε για SSMS & αντιγράφηκε ✓';
+      } else {
+        statusSpan.textContent='Το SQL ετοιμάστηκε παρακάτω — πατήστε Αντιγραφή.';
+        if(!manualCopyBtn){
+          manualCopyBtn=document.createElement('button'); manualCopyBtn.type='button'; manualCopyBtn.className='quiet';
+          manualCopyBtn.textContent='Αντιγραφή SQL';
+          manualCopyBtn.addEventListener('click', async ()=>{
+            if(lastRetouched && await copyText(lastRetouched)){
+              statusSpan.textContent='Αντιγράφηκε ✓'; manualCopyBtn.remove(); manualCopyBtn=null;
+            }
+          });
+          bar.append(manualCopyBtn);
+        }
+      }
+      statusSpan.hidden=false;
+    } catch(e){
+      statusSpan.textContent=e.message; statusSpan.hidden=false;
+    } finally {
+      retouchBtn.disabled=false; copySsmsBtn.disabled=false; retouchBtn.textContent='AI Retouch & Copy ✦';
+      if(window.NeuralFX) window.NeuralFX.setThinking(false);
+      status().catch(()=>{});
+    }
+  });
+
+  bar.append(copySsmsBtn, retouchBtn, statusSpan);
+  details.insertBefore(bar, preEl);
 }
 function appendAssistantMessage(data, turnContext) {
   const msg=document.createElement('div'); msg.className='chat-msg chat-assistant';
@@ -356,7 +493,7 @@ function appendAssistantMessage(data, turnContext) {
     appendChatDetails(msg,'Περιορισμοί / προειδοποιήσεις',d=>{ const ul=document.createElement('ul'); data.warnings.forEach(x=>{const li=document.createElement('li');li.textContent=x;ul.append(li);}); d.append(ul); });
   }
   if(data.sql){
-    appendChatDetails(msg,data.generated?'SQL που δημιούργησε το AI':'SQL που εκτελέστηκε',d=>{ const pre=document.createElement('pre'); pre.textContent=data.sql+'\n\nΠαράμετροι: '+JSON.stringify(data.parameters||{},null,2); d.append(pre); });
+    appendChatDetails(msg,data.generated?'SQL που δημιούργησε το AI':'SQL που εκτελέστηκε',d=>{ const pre=document.createElement('pre'); pre.textContent=data.sql+'\n\nΠαράμετροι: '+JSON.stringify(data.parameters||{},null,2); d.append(pre); attachSqlCopyControls(d,data,pre); });
   }
   if((data.kind==='query' && data.sql) || (data.kind==='conversation' && data.summary)){
     attachChatSaveAction(msg,data,turnContext);
@@ -371,7 +508,7 @@ function appendErrorMessage(err) {
   const text=document.createElement('p'); text.className='chat-text'; text.textContent=err.message;
   msg.append(head,text);
   if(err.sql){
-    appendChatDetails(msg,'SQL που δημιούργησε το AI',d=>{ const pre=document.createElement('pre'); pre.textContent=err.sql+'\n\nΠαράμετροι: '+JSON.stringify(err.parameters||{},null,2); d.append(pre); });
+    appendChatDetails(msg,'SQL που δημιούργησε το AI',d=>{ const pre=document.createElement('pre'); pre.textContent=err.sql+'\n\nΠαράμετροι: '+JSON.stringify(err.parameters||{},null,2); d.append(pre); attachSqlCopyControls(d,err,pre); });
   }
   $('chat-log').append(msg); scrollChat();
 }
@@ -386,7 +523,7 @@ async function run(operation) {
   appendUserMessage(promptText,date,storeId);
   chatHistory.push({role:'user',text:promptText});
   if(!operation) $('question').value='';
-  setBusy(true); $('results').hidden=true; $('empty').hidden=true;
+  setBusy(true, !operation); $('results').hidden=true; $('empty').hidden=true;
   notice(operation ? 'Γίνεται ανάκτηση από τον connector και έλεγχος δεδομένων…' : 'Το AI σκέφτεται και εξετάζει το ερώτημα…', 'loading');
   try {
     const data=await api('/api/ask',{question:operation ? '' : questionText,date,storeId,operation,history:historyToSend});
@@ -405,13 +542,13 @@ async function run(operation) {
     if(e.sql){ $('results').hidden=false; $('result-title').textContent='Αποτυχία εκτέλεσης SQL'; $('metrics').hidden=true; $('stock-table').hidden=true; $('source').textContent='ERP · Αποτυχία'; $('source').className='badge'; $('summary').textContent=e.message; $('provenance').textContent='Επιλεγμένη ημερομηνία: '+(e.scope||date)+' · Χώρος: '+(e.storeId||storeId); $('warnings').replaceChildren(); const oldSql=$('executed-query'); if(oldSql)oldSql.remove(); appendSqlDetails(e); }
     else $('empty').hidden=false;
   }
-  finally {setBusy(false);}
+  finally { setBusy(false, false); if(!operation) status().catch(()=>{}); }
 }
 function appendSqlDetails(data) {
   const details=document.createElement('details'),label=document.createElement('summary'),sql=document.createElement('pre'),params=document.createElement('pre');
   details.id='executed-query';details.className='card evidence';label.textContent=data.generated?'SQL που δημιούργησε το AI':'SQL που εκτελέστηκε';sql.textContent=data.sql;
   params.textContent='Παράμετροι ερωτήματος: '+JSON.stringify(data.parameters||{},null,2)+'\nΗμερομηνία επιλογής: '+(data.scope||$('date').value)+' · Χώρος: '+(data.storeId||$('store').value)+'\n@CompanyId / @FiscalYearId: από τις τοπικές ρυθμίσεις του connector. Τα φίλτρα ισχύουν μόνο όπου χρησιμοποιούνται στο SQL.';
-  details.append(label,sql,params);$('results').append(details);
+  details.append(label,sql,params);attachSqlCopyControls(details,data,sql);$('results').append(details);
 }
 function downloadCsv(table) {
   const esc=v=>{const s=v===null||v===undefined?'':String(v);return /[",\r\n;]/.test(s)?'"'+s.replaceAll('"','""')+'"':s;};

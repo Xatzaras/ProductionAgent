@@ -8,7 +8,7 @@ using ProductionAgent;
 namespace ProductionAgent.Server;
 
 public record RetrievedKnowledge(KnowledgeSnapshot Knowledge,LibraryEntry[] Queries,KnownTable[] Schema,int SelectedEntries,int SelectedObjects);
-public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory clients)
+public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory clients,AiUsageTracker? usage=null)
 {
     private sealed record CachedGraph(string Revision,SchemaGraph Graph);
     private CachedGraph? cachedGraph;
@@ -232,6 +232,7 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
             text=new{format=new{type="json_schema",name="retrieval_keywords",strict=true,schema=new{type="object",properties=new{terms=new{type="array",items=new{type="string"}}},required=new[]{"terms"},additionalProperties=false}}}});
         using var response=await http.SendAsync(message,ct);response.EnsureSuccessStatusCode();
         using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        usage?.RecordFromResponse(config["AI:Model"],json.RootElement);
         if(json.RootElement.GetProperty("status").GetString()!="completed")return [];
         var answer=string.Concat(json.RootElement.GetProperty("output").EnumerateArray().Where(o=>o.TryGetProperty("type",out var t)&&t.GetString()=="message")
             .SelectMany(o=>o.GetProperty("content").EnumerateArray()).Where(c=>c.GetProperty("type").GetString()=="output_text").Select(c=>c.GetProperty("text").GetString()));
