@@ -14,6 +14,7 @@ builder.Services.AddSingleton<KnowledgeLibrary>();
 builder.Services.AddSingleton<QueryAnswer>();
 builder.Services.AddSingleton<SchemaCatalog>();
 builder.Services.AddSingleton<KnowledgeRetrieval>();
+builder.Services.AddSingleton<QueryKnowledgeSuggester>();
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
@@ -106,6 +107,12 @@ app.MapPost("/api/library/preview", (LibraryDraft draft) =>
 {
     try { return Results.Ok(new { markdown = KnowledgeLibrary.RenderEntry(KnowledgeLibrary.Normalize(draft)) }); }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+}).RequireRateLimiting("write");
+app.MapPost("/api/library/suggest", async (SuggestKnowledgeRequest request, QueryKnowledgeSuggester suggester, CompanyKnowledge knowledge, SchemaCatalog schemaCatalog, HttpContext context) =>
+{
+    var core = await knowledge.ReadCore(context.RequestAborted);
+    var currentSchema = await schemaCatalog.Read(context.RequestAborted);
+    return Results.Ok(await suggester.Suggest(request, core, currentSchema, context.RequestAborted));
 }).RequireRateLimiting("write");
 app.MapPost("/api/library", async (LibraryDraft draft, KnowledgeLibrary library, HttpContext context) =>
 {

@@ -310,4 +310,47 @@ Check("SchemaGraph extracts View joins and infers PK/ID/Code joins without decla
     Assert(context.Schema.Any(t=>t.Name=="PRDTRADELINES") && context.Schema.Any(t=>t.Name=="PRDBOM"));
     Assert(context.Knowledge.Markdown.Contains("SUGGESTED JOIN") && context.Knowledge.Markdown.Contains("VIEW JOIN"));
 });
+Check("Wide 200-column ERP tables fit within retrieval budget without dropping COMITEMS or trade lines",()=>{
+    SchemaColumn[] WideCols(params string[] keyCols)=>keyCols.Select(k=>new SchemaColumn(k,"int",false,0,""))
+        .Concat(Enumerable.Range(1,195).Select(i=>new SchemaColumn($"COL_{i}","nvarchar(100)",true,0,""))).ToArray();
+    var wideSchema=new DatabaseSchema(SavedQueryPolicy.DatabaseName,DateTimeOffset.UtcNow,true,[
+        new SchemaObject("dbo","CMPTRADES","TABLE","",WideCols("BZID","BZCOMPID","BZDATE","BZSECTION","BZDOCSERID"),null),
+        new SchemaObject("dbo","COMCUSTDOCSERIES","TABLE","",WideCols("BZCODEID","BZCOMPID","BZSHORTCUT"),null),
+        new SchemaObject("dbo","COMCUSTITEMTRADELINES","TABLE","",WideCols("BZID","BZCOMPID","BZTRADEID","BZITEMID","BZQUANTITY"),null),
+        new SchemaObject("dbo","COMITEMS","TABLE","",WideCols("BZID","BZCOMPID","BZCODE","BZDESC"),null),
+        new SchemaObject("dbo","CMPCOMPANIES","TABLE","",WideCols("BZCODEID","BZNAME"),null)
+    ],[
+        new SchemaRelation("FK_CMP_TRADES","dbo","CMPTRADES","BZCOMPID","dbo","CMPCOMPANIES","BZCODEID",1),
+        new SchemaRelation("FK_CMP_SERIES","dbo","COMCUSTDOCSERIES","BZCOMPID","dbo","CMPCOMPANIES","BZCODEID",1),
+        new SchemaRelation("FK_CMP_ITEMS","dbo","COMITEMS","BZCOMPID","dbo","CMPCOMPANIES","BZCODEID",1),
+        new SchemaRelation("FK_LINES_TRADE","dbo","COMCUSTITEMTRADELINES","BZTRADEID","dbo","CMPTRADES","BZID",1),
+        new SchemaRelation("FK_LINES_ITEM","dbo","COMCUSTITEMTRADELINES","BZITEMID","dbo","COMITEMS","BZID",1)
+    ],[]);
+    var service=new KnowledgeRetrieval(libraryConfig,new FakeAiClients(_=>throw new Exception("No AI needed")));
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+    var context=service.Select("παραγγελίες έδρα κωδικούς σουβλάκι",core,new("empty",[],""),new("wide-rev",wideSchema),CancellationToken.None,false).GetAwaiter().GetResult();
+    Assert(context.Schema.Any(t=>t.Name=="CMPTRADES") && context.Schema.Any(t=>t.Name=="COMCUSTITEMTRADELINES") && context.Schema.Any(t=>t.Name=="COMITEMS"));
+    Assert(!context.Schema.Any(t=>t.Name=="CMPCOMPANIES"));
+});
+Check("QueryKnowledgeSuggester infers tables, joins, parameters and falls back deterministically",()=>{
+    var sql="SELECT i.BZCODE, i.BZDESC, u.BZDESCR AS UnitName FROM dbo.COMITEMS i INNER JOIN dbo.COMUNITS u ON u.BZID = i.BZMUNITID WHERE i.BZCOMPID = @CompanyId AND i.BZDESC LIKE @SearchTerm";
+    var req=new SuggestKnowledgeRequest("Φέρε είδη με μονάδα μέτρησης", "Επιστράφηκαν 12 είδη με μονάδα KG/TEM.", sql, new(){["@SearchTerm"]="%σουβλάκι%"}, ["BZCODE","BZDESC","UnitName"], ["nvarchar","nvarchar","nvarchar"], [["100","ΣΟΥΒΛΑΚΙ","ΤΕΜ"]], 12, ["Το JOIN COMUNITS δεν έχει δηλωμένο FK."], "2026-12-10", 1, "Αυτόματη αναζήτηση", [new("user","Ποιες παραγγελίες έχουν σουβλάκι;",null,null,null,null,null)]);
+    var core=new CompanyKnowledge(testEnvironment,largeLibrary).ReadCore().GetAwaiter().GetResult();
+
+    var offlineConfig=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>()).Build();
+    var fallback=new QueryKnowledgeSuggester(offlineConfig,new FakeAiClients(_=>throw new Exception("Should not call AI")))
+        .Suggest(req,core,null,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(!fallback.UsedAi && fallback.Kind=="query");
+    Assert(fallback.Content.Contains("COMITEMS") && fallback.Content.Contains("COMUNITS") && fallback.Content.Contains("COMUNITS.BZID = COMITEMS.BZMUNITID"));
+    Assert(fallback.Parameters.Contains("@SearchTerm") && fallback.Results.Contains("UnitName"));
+    Assert(fallback.Limitations.Contains("FK"));
+
+    var aiSuggester=new QueryKnowledgeSuggester(aiConfig,new FakeAiClients(async httpReq=>{
+        using var payload=JsonDocument.Parse(await httpReq.Content!.ReadAsStringAsync());
+        Assert(payload.RootElement.GetProperty("input").GetString()!.Contains("COMUNITS"));
+        return FakeAiClients.Response(new { kind="query", title="Είδη με μονάδα μέτρησης (COMUNITS)", content="Το query ενώνει COMITEMS και COMUNITS μέσω BZMUNITID = BZID για να εμφανίζει τη μονάδα μέτρησης.", parameters="@SearchTerm: φίλτρο περιγραφής, @CompanyId: εταιρεία", results="Κωδικός, περιγραφή και μονάδα μέτρησης (UnitName)", limitations="Join COMUNITS χωρίς δηλωμένο FK." });
+    }));
+    var aiResult=aiSuggester.Suggest(req,core,null,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(aiResult.UsedAi && aiResult.Title=="Είδη με μονάδα μέτρησης (COMUNITS)" && aiResult.Content.Contains("BZMUNITID = BZID"));
+});
 Console.WriteLine($"{passed} checks passed.");

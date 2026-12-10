@@ -160,7 +160,147 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
   container.append(toolbar,tableEl);
   return container;
 }
-function appendAssistantMessage(data) {
+function makeSaveField(labelText, control) {
+  const wrap=document.createElement('div'), label=document.createElement('label');
+  label.textContent=labelText; wrap.append(label, control); return wrap;
+}
+function buildChatSavePanel(suggestion, contextData, onSaved, onCancel) {
+  let entryId=crypto.randomUUID();
+  const panel=document.createElement('div'); panel.className='chat-save-panel';
+  const head=document.createElement('div'); head.className='chat-save-panel-head';
+  const badge=document.createElement('span'); badge.className='badge online';
+  badge.textContent=suggestion.usedAi ? 'Αυτόματο συμπέρασμα AI' : 'Αυτόματη ανάλυση SQL';
+  const hint=document.createElement('span'); hint.className='muted';
+  hint.textContent='Ελέγξτε ή προσαρμόστε το συμπέρασμα πριν αποθηκευτεί μόνιμα.';
+  head.append(badge, hint);
+
+  const kindSel=document.createElement('select');
+  if(suggestion.sql) kindSel.append(new Option('Query και επεξήγηση', 'query'));
+  kindSel.append(new Option('Εταιρική γνώση / κανόνας', 'knowledge'));
+  kindSel.value=suggestion.sql && suggestion.kind==='query' ? 'query' : 'knowledge';
+
+  const titleInput=document.createElement('input');
+  titleInput.type='text'; titleInput.maxLength=160; titleInput.required=true; titleInput.value=suggestion.title||'';
+  const grid=document.createElement('div'); grid.className='chat-save-grid';
+  grid.append(makeSaveField('Τύπος καταχώρισης', kindSel), makeSaveField('Τίτλος *', titleInput));
+
+  const contentInput=document.createElement('textarea');
+  contentInput.rows=4; contentInput.maxLength=6000; contentInput.required=true; contentInput.value=suggestion.content||'';
+
+  const paramsInput=document.createElement('textarea');
+  paramsInput.rows=2; paramsInput.maxLength=2000; paramsInput.value=suggestion.parameters||'';
+  const resultsInput=document.createElement('textarea');
+  resultsInput.rows=2; resultsInput.maxLength=2000; resultsInput.value=suggestion.results||'';
+  const limitsInput=document.createElement('textarea');
+  limitsInput.rows=2; limitsInput.maxLength=2000; limitsInput.value=suggestion.limitations||'';
+  const sourceInput=document.createElement('input');
+  sourceInput.type='text'; sourceInput.maxLength=500; sourceInput.value=suggestion.source||'Συνομιλία AI';
+
+  const extra=document.createElement('details'); extra.className='chat-save-extra';
+  const extraSum=document.createElement('summary');
+  extraSum.textContent=suggestion.sql ? 'Παράμετροι, αποτελέσματα, περιορισμοί & SQL' : 'Παράμετροι, αποτελέσματα & περιορισμοί';
+  const extraBody=document.createElement('div'); extraBody.className='chat-save-extra-body';
+  extraBody.append(
+    makeSaveField('Παράμετροι / πεδίο εφαρμογής', paramsInput),
+    makeSaveField('Αποτελέσματα / μονάδες', resultsInput),
+    makeSaveField('Περιορισμοί', limitsInput),
+    makeSaveField('Πηγή', sourceInput)
+  );
+  if(suggestion.sql){
+    const pre=document.createElement('pre'); pre.textContent=suggestion.sql;
+    extraBody.append(makeSaveField('SQL query που θα αποθηκευτεί (όταν ο τύπος είναι Query)', pre));
+  }
+  extra.append(extraSum, extraBody);
+
+  const errLine=document.createElement('p'); errLine.className='chat-save-error'; errLine.hidden=true;
+  const confirmBtn=document.createElement('button'); confirmBtn.type='button'; confirmBtn.textContent='Επιβεβαίωση αποθήκευσης';
+  const cancelBtn=document.createElement('button'); cancelBtn.type='button'; cancelBtn.className='quiet'; cancelBtn.textContent='Ακύρωση';
+  const btns=document.createElement('div'); btns.className='chat-save-buttons';
+  btns.append(confirmBtn, cancelBtn);
+
+  cancelBtn.addEventListener('click', ()=>{ panel.remove(); onCancel(); });
+  confirmBtn.addEventListener('click', async ()=>{
+    errLine.hidden=true; errLine.textContent='';
+    if(!titleInput.value.trim() || !contentInput.value.trim()){
+      errLine.textContent='Συμπληρώστε τίτλο και συμπέρασμα/επεξήγηση.'; errLine.hidden=false; return;
+    }
+    confirmBtn.disabled=true; cancelBtn.disabled=true; confirmBtn.textContent='Αποθήκευση…';
+    try{
+      const latest=await api('/api/library');
+      const snapshot=await api('/api/library', {
+        id:entryId, kind:kindSel.value, title:titleInput.value.trim(), content:contentInput.value.trim(),
+        sql:kindSel.value==='query' ? (suggestion.sql||'') : '',
+        parameters:paramsInput.value.trim(), results:resultsInput.value.trim(),
+        limitations:limitsInput.value.trim(), source:sourceInput.value.trim(),
+        expectedRevision:latest.revision
+      });
+      renderLibrary(snapshot);
+      Promise.allSettled([loadKnowledge(), loadQueryCatalog()]);
+      panel.remove();
+      onSaved(kindSel.value);
+    } catch(e){
+      errLine.textContent=e.message; errLine.hidden=false;
+      confirmBtn.disabled=false; cancelBtn.disabled=false; confirmBtn.textContent='Επιβεβαίωση αποθήκευσης';
+    }
+  });
+
+  panel.append(head, grid, makeSaveField('Συμπέρασμα & επεξήγηση query *', contentInput), extra, errLine, btns);
+  return panel;
+}
+function attachChatSaveAction(msg, data, turnContext) {
+  const actions=document.createElement('div'); actions.className='chat-actions';
+  const saveBtn=document.createElement('button'); saveBtn.type='button'; saveBtn.className='quiet chat-save-btn';
+  saveBtn.textContent='Αποθήκευση στη γνώση ✦';
+  const statusEl=document.createElement('span'); statusEl.className='chat-save-status'; statusEl.hidden=true;
+  actions.append(saveBtn, statusEl);
+  msg.append(actions);
+
+  let panel=null, saved=false;
+  saveBtn.addEventListener('click', async ()=>{
+    if(saved) return;
+    if(panel){
+      panel.hidden=!panel.hidden;
+      saveBtn.textContent=panel.hidden?'Εμφάνιση φόρμας αποθήκευσης':'Απόκρυψη φόρμας αποθήκευσης';
+      if(!panel.hidden) scrollChat();
+      return;
+    }
+    saveBtn.disabled=true; saveBtn.textContent='Σύνταξη συμπεράσματος…'; statusEl.hidden=true;
+    try{
+      const suggestion=await api('/api/library/suggest', {
+        question:turnContext?.question||'',
+        summary:data.summary||'',
+        sql:data.sql||null,
+        parameters:data.parameters||null,
+        columns:data.table?.columns||null,
+        types:data.table?.types||null,
+        sampleRows:data.table?.rows?.slice(0,8)||null,
+        rowCount:data.table?.rows?.length ?? null,
+        warnings:data.warnings||null,
+        scope:data.scope||null,
+        storeId:data.storeId??null,
+        queryTitle:data.queryTitle||null,
+        history:(turnContext?.history||[]).slice(-6)
+      });
+      panel=buildChatSavePanel(
+        suggestion, turnContext,
+        kind=>{
+          saved=true; panel=null;
+          saveBtn.textContent='Αποθηκεύτηκε στη γνώση ✓'; saveBtn.classList.add('saved'); saveBtn.disabled=true;
+          statusEl.textContent=kind==='query'?'Προστέθηκε στα ενεργά queries (Εκπαίδευση LLM).':'Προστέθηκε στους κανόνες γνώσης (Εκπαίδευση LLM).';
+          statusEl.hidden=false;
+        },
+        ()=>{ panel=null; saveBtn.disabled=false; saveBtn.textContent='Αποθήκευση στη γνώση ✦'; }
+      );
+      msg.append(panel);
+      saveBtn.disabled=false; saveBtn.textContent='Απόκρυψη φόρμας αποθήκευσης';
+      scrollChat();
+    } catch(e){
+      statusEl.textContent=e.message; statusEl.hidden=false;
+      saveBtn.disabled=false; saveBtn.textContent='Αποθήκευση στη γνώση ✦';
+    }
+  });
+}
+function appendAssistantMessage(data, turnContext) {
   const msg=document.createElement('div'); msg.className='chat-msg chat-assistant';
   const head=document.createElement('div'); head.className='chat-head';
   const badge=document.createElement('span');
@@ -184,6 +324,9 @@ function appendAssistantMessage(data) {
   }
   if(data.sql){
     appendChatDetails(msg,data.generated?'SQL που δημιούργησε το AI':'SQL που εκτελέστηκε',d=>{ const pre=document.createElement('pre'); pre.textContent=data.sql+'\n\nΠαράμετροι: '+JSON.stringify(data.parameters||{},null,2); d.append(pre); });
+  }
+  if((data.kind==='query' && data.sql) || (data.kind==='conversation' && data.summary)){
+    attachChatSaveAction(msg,data,turnContext);
   }
   $('chat-log').append(msg); scrollChat();
 }
@@ -220,7 +363,7 @@ async function run(operation) {
       columns:data.table?.columns ?? null,
       sampleRows:data.table?.rows?.slice(0,8).map(r=>r.join(' | ')) ?? null
     });
-    appendAssistantMessage(data);
+    appendAssistantMessage(data, {question:promptText, history:historyToSend});
     render(data); notice('');
   } catch(e) {
     chatHistory.push({role:'assistant',text:e.message,sql:e.sql||null,kind:'error'});
