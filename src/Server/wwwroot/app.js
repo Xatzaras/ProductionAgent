@@ -56,7 +56,7 @@ async function api(path, body) {
   if (!response.ok) { const err = new Error((response.status===404 && path.startsWith('/api/library') ? 'Η έκδοση του server δεν υποστηρίζει αποθήκευση γνώσης. Σταματήστε την εφαρμογή, εκτελέστε ξανά START.cmd και ανανεώστε με Ctrl+F5.' : data.error) || (response.status === 429 ? 'Πολλά αιτήματα. Περιμένετε ένα λεπτό.' : 'Αποτυχία επικοινωνίας ('+response.status+').')); Object.assign(err,{sql:data.sql,parameters:data.parameters,generated:data.generated,scope:data.scope,storeId:data.storeId}); throw err; }
   return data;
 }
-function setBusy(value) { busy = value; document.querySelectorAll('[data-operation]').forEach(x=>x.disabled=value); $('ask').disabled=value || !aiEnabled; $('date').disabled=value; $('store').disabled=value; $('logout').disabled=value || libraryBusy; }
+function setBusy(value) { busy = value; document.querySelectorAll('[data-operation]').forEach(x=>x.disabled=value); $('ask').disabled=value || !aiEnabled; $('date').disabled=value; $('store').disabled=value; $('logout').disabled=value || libraryBusy; if(window.NeuralFX) window.NeuralFX.setThinking(value); }
 function setLibraryBusy(value) {
   libraryBusy=value;
   document.querySelectorAll('[data-library-action]').forEach(x=>x.disabled=value);
@@ -126,23 +126,51 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
   const toolbar=document.createElement('div');toolbar.className='chat-table-bar';
   const info=document.createElement('span');info.className='muted';
   const total=table.rows.length;
-  info.textContent=total>initialLimit?`Εμφανίζονται οι πρώτες ${initialLimit} από ${total} γραμμές`:`${total} εγγραφές`;
+  const normalInfoText=()=>shownAll || total<=initialLimit ? `${total} εγγραφές` : `Εμφανίζονται οι πρώτες ${initialLimit} από ${total} γραμμές`;
+  let shownAll=total<=initialLimit, olapMode=false, olapInstance=null;
+  info.textContent=normalInfoText();
   const actions=document.createElement('div');actions.className='query-actions';
   let showAllBtn=null;
   if(total>initialLimit){
     showAllBtn=document.createElement('button');showAllBtn.type='button';showAllBtn.className='quiet';showAllBtn.textContent=`Εμφάνιση όλων (${total})`;
     actions.append(showAllBtn);
   }
+  if(total>0 && window.OlapView){
+    const olapBtn=document.createElement('button');olapBtn.type='button';olapBtn.className='quiet olap-toggle-btn';olapBtn.textContent='Μετατροπή σε OLAP';
+    olapBtn.addEventListener('click',()=>{
+      olapMode=!olapMode;
+      if(olapMode){
+        if(!olapInstance) olapInstance=window.OlapView.create(table,tableWrapClass);
+        tableEl.replaceWith(olapInstance.element);
+        if(showAllBtn) showAllBtn.hidden=true;
+        info.textContent=`Δυναμικό OLAP · ${total} αρχικές εγγραφές`;
+        olapBtn.textContent='Προβολή κανονικού πίνακα';
+        olapBtn.classList.add('active-olap');
+      } else {
+        olapInstance.element.replaceWith(tableEl);
+        if(showAllBtn && !shownAll) showAllBtn.hidden=false;
+        info.textContent=normalInfoText();
+        olapBtn.textContent='Μετατροπή σε OLAP';
+        olapBtn.classList.remove('active-olap');
+      }
+    });
+    actions.append(olapBtn);
+  }
   if(total>0){
     const xlsxBtn=document.createElement('button');xlsxBtn.type='button';xlsxBtn.className='quiet';xlsxBtn.textContent='Εξαγωγή Excel (.xlsx)';
     xlsxBtn.addEventListener('click',async()=>{
       xlsxBtn.disabled=true;
-      try{ await downloadExcel(table,title); }
+      const exportSrc=olapMode && olapInstance ? olapInstance.getExportTable() : table;
+      const exportTitle=olapMode ? `${title || 'Αποτελέσματα'} (OLAP)` : title;
+      try{ await downloadExcel(exportSrc,exportTitle); }
       catch(e){ notice(e.message,'error'); }
       finally{ xlsxBtn.disabled=false; }
     });
     const csvBtn=document.createElement('button');csvBtn.type='button';csvBtn.className='quiet';csvBtn.textContent='CSV';
-    csvBtn.addEventListener('click',()=>downloadCsv(table));
+    csvBtn.addEventListener('click',()=>{
+      const exportSrc=olapMode && olapInstance ? olapInstance.getExportTable() : table;
+      downloadCsv(exportSrc);
+    });
     actions.append(xlsxBtn,csvBtn);
   }
   toolbar.append(info,actions);
@@ -153,8 +181,10 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
       const full=buildTableElement(table.columns,table.types,table.rows);
       full.className=tableWrapClass;
       tableEl.replaceWith(full);tableEl=full;
-      info.textContent=`Εμφανίζονται όλες οι ${total} γραμμές`;
+      shownAll=true;
+      info.textContent=normalInfoText();
       showAllBtn.remove();
+      showAllBtn=null;
     });
   }
   container.append(toolbar,tableEl);
@@ -265,6 +295,7 @@ function attachChatSaveAction(msg, data, turnContext) {
       return;
     }
     saveBtn.disabled=true; saveBtn.textContent='Σύνταξη συμπεράσματος…'; statusEl.hidden=true;
+    if(window.NeuralFX) window.NeuralFX.setThinking(true);
     try{
       const suggestion=await api('/api/library/suggest', {
         question:turnContext?.question||'',
@@ -297,6 +328,8 @@ function attachChatSaveAction(msg, data, turnContext) {
     } catch(e){
       statusEl.textContent=e.message; statusEl.hidden=false;
       saveBtn.disabled=false; saveBtn.textContent='Αποθήκευση στη γνώση ✦';
+    } finally {
+      if(window.NeuralFX) window.NeuralFX.setThinking(busy);
     }
   });
 }
