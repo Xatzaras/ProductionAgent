@@ -415,10 +415,74 @@ Check("Entersoft source isolates schema catalog and routes queries without BZCOM
     var core=new KnowledgeSnapshot("entersoft-core","rev","# Entersoft ERP",[],[ ]);
     var router=new IntentRouter(aiConfig,new FakeAiClients(async req=>{
         using var payload=JsonDocument.Parse(await req.Content!.ReadAsStringAsync());
-        Assert(!payload.RootElement.GetProperty("instructions").GetString()!.Contains("stock, coverage, shortages"));
+        var instr=payload.RootElement.GetProperty("instructions").GetString()!;
+        Assert(!instr.Contains("stock, coverage, shortages") && !instr.Contains("BZPRDTRADESID") && !instr.Contains("BZCNTUNITSHORT"));
+        Assert(instr.Contains($"up to {GeneratedQueryPolicy.MaxTables} tables/views"));
         return FakeAiClients.Response(new{operation="generated-query",parameters=new[]{new{name="@Search",value="%ΚΟΤ%"}},sql="SELECT i.Code, i.Description FROM [ES00Kasidis].[dbo].[ESFIItem] AS i WHERE i.Description LIKE @Search",answer="",evidence=Array.Empty<string>()});
     }));
     var decision=router.Route(new AskRequest("Είδη Entersoft",new DateOnly(2026,12,10),4,null,null,null,DataSources.Entersoft),core,CancellationToken.None,[],[new("dbo","ESFIItem",["GID","Code","Description"])],"ES00Kasidis").GetAwaiter().GetResult();
     Assert(decision.Operation=="generated-query" && !decision.Sql!.Contains("BZCOMPID"));
+});
+Check("GeneratedQueryPolicy supports 16-table self-joined Entersoft fulfillment chains up to MaxTables",()=>{
+    var esTables=new KnownTable[]{
+        new("dbo","ESFILineItem",["GID","fDocumentGID","fItemGID","fItemMUGID","Quantity","QtyBaseMU","QtyAlternateMU","fCompanyCode"]),
+        new("dbo","ESFIDocumentTrade",["GID","ADCode","ADRegistrationDate","TradeAccountType","ADCancelState","fTradeAccountGID","fADDocumentTypeGID"]),
+        new("dbo","ESFIItem",["GID","Code","Description"]),
+        new("dbo","ESFITradeAccount",["GID","Code","Name"]),
+        new("dbo","ESMMItemMU",["GID","fMUCode"]),
+        new("dbo","ESMMZMeasurementUnit",["Code"]),
+        new("dbo","ESFIDocumentType",["GID"]),
+        new("dbo","ESFILineItemFulfillment",["fSourceLineItemGID","fTargetLineItemGID","fSourceDocumentGID"])
+    };
+    const string sql16="""
+SELECT t0.ADCode AS DeliveryCode, c.Name AS CustomerName, i.Code AS ItemCode, i.Description,
+       l0.QtyBaseMU AS DeliveryQty, l3.QtyBaseMU AS OrderQty, t3.ADCode AS OrderCode,
+       ISNULL(l0.QtyBaseMU, 0) - ISNULL(l3.QtyBaseMU, 0) AS DiffQty
+FROM dbo.ESFILineItem AS l0
+LEFT JOIN dbo.ESFIItem AS i ON l0.fItemGID = i.GID
+INNER JOIN dbo.ESFIDocumentTrade AS t0 ON l0.fDocumentGID = t0.GID
+LEFT JOIN dbo.ESMMItemMU AS imu ON l0.fItemMUGID = imu.GID
+LEFT JOIN dbo.ESFILineItemFulfillment AS f1 ON l0.GID = f1.fTargetLineItemGID
+LEFT JOIN dbo.ESFIDocumentType AS dt ON t0.fADDocumentTypeGID = dt.GID
+LEFT JOIN dbo.ESMMZMeasurementUnit AS mu ON imu.fMUCode = mu.Code
+INNER JOIN dbo.ESFITradeAccount AS c ON t0.fTradeAccountGID = c.GID
+LEFT JOIN dbo.ESFILineItem AS l1 ON f1.fSourceLineItemGID = l1.GID
+LEFT JOIN dbo.ESFIDocumentTrade AS t1 ON f1.fSourceDocumentGID = t1.GID
+LEFT JOIN dbo.ESFILineItemFulfillment AS f2 ON l1.GID = f2.fTargetLineItemGID
+LEFT JOIN dbo.ESFIDocumentTrade AS t2 ON f2.fSourceDocumentGID = t2.GID
+LEFT JOIN dbo.ESFILineItem AS l2 ON f2.fSourceLineItemGID = l2.GID
+LEFT JOIN dbo.ESFILineItemFulfillment AS f3 ON l2.GID = f3.fTargetLineItemGID
+INNER JOIN dbo.ESFILineItem AS l3 ON f3.fSourceLineItemGID = l3.GID
+LEFT JOIN dbo.ESFIDocumentTrade AS t3 ON l3.fDocumentGID = t3.GID
+WHERE t0.ADRegistrationDate BETWEEN @FromDate AND @ToDate
+  AND l0.fCompanyCode = @EsCompany
+  AND c.Name COLLATE Greek_CI_AI LIKE @Customer
+  AND ISNULL(l0.QtyBaseMU, 0) - ISNULL(l3.QtyBaseMU, 0) <> 0
+""";
+    var prepared=GeneratedQueryPolicy.Prepare(sql16,esTables,new(){["@FromDate"]="2026-12-10",["@ToDate"]="2026-12-10 23:59:59",["@EsCompany"]="001",["@Customer"]="%ΜΕΤΡΟ%"},"ES00Kasidis");
+    Assert(prepared.Contains("CustomerName") && prepared.Contains("DiffQty"));
+
+    var joins21=string.Join("\n",Enumerable.Range(1,GeneratedQueryPolicy.MaxTables).Select(n=>$"INNER JOIN dbo.ESFIItem AS i{n} ON i{n}.GID = l0.fItemGID"));
+    Reject(()=>GeneratedQueryPolicy.Prepare($"SELECT l0.GID FROM dbo.ESFILineItem AS l0\n{joins21}",esTables,new(),"ES00Kasidis"));
+});
+Check("SchemaGraph infers Entersoft GID and f*GID key joins without declared FKs",()=>{
+    var esSchema=new DatabaseSchema("ES00Kasidis",DateTimeOffset.UtcNow,true,[
+        new("dbo","ESFIItem","TABLE","", [new("GID","uniqueidentifier",false,1,""),new("Code","nvarchar(50)",false,0,"")],null),
+        new("dbo","ESFITradeAccount","TABLE","", [new("GID","uniqueidentifier",false,1,""),new("Name","nvarchar(120)",true,0,"")],null),
+        new("dbo","ESFILineItem","TABLE","", [new("GID","uniqueidentifier",false,1,""),new("fItemGID","uniqueidentifier",false,0,""),new("fTradeAccountGID","uniqueidentifier",true,0,"")],null)
+    ],[],[]);
+    var graph=SchemaGraph.Build(esSchema);
+    Assert(graph.SuggestedJoins.Any(e=>e.ChildTable=="ESFILineItem" && e.ChildColumn=="fItemGID" && e.ParentTable=="ESFIItem" && e.ParentColumn=="GID"));
+    Assert(graph.SuggestedJoins.Any(e=>e.ChildTable=="ESFILineItem" && e.ChildColumn=="fTradeAccountGID" && e.ParentTable=="ESFITradeAccount" && e.ParentColumn=="GID"));
+});
+Check("KnowledgeLibrary ParseImportDocument and SaveBatch import Markdown and SQL files safely",()=>{
+    var batchLib=new KnowledgeLibrary(testEnvironment,libraryConfig,Path.Combine(testDirectory,"batch-es"));
+    var md="## Κανόνας Entersoft\nΤα κλειδιά είναι GID.\n\n## Είδη Entersoft\nΦέρνει είδη.\n```sql\nSELECT Code FROM dbo.ESFIItem;\n```";
+    var drafts=KnowledgeLibrary.ParseImportDocument(md,"empty",null,"entersoft-pack.md");
+    Assert(drafts.Length==2 && drafts[0].Kind=="knowledge" && drafts[1].Kind=="query");
+    var (snap,added)=batchLib.SaveBatch(drafts,"empty",CancellationToken.None,"ES00Kasidis").GetAwaiter().GetResult();
+    Assert(added==2 && snap.Entries.Length==2);
+    var (snap2,added2)=batchLib.SaveBatch(KnowledgeLibrary.ParseImportDocument(md,snap.Revision,null,"entersoft-pack.md"),snap.Revision,CancellationToken.None,"ES00Kasidis").GetAwaiter().GetResult();
+    Assert(added2==0 && snap2.Revision==snap.Revision);
 });
 Console.WriteLine($"{passed} checks passed.");

@@ -89,6 +89,8 @@ app.MapGet("/api/status", async (JobBroker broker, IntentRouter router, AiUsageT
         connected = broker.LastPoll is { } time && DateTimeOffset.UtcNow - time < TimeSpan.FromSeconds(15),
         entersoftConnected = broker.LastEntersoftPoll is { } eTime && DateTimeOffset.UtcNow - eTime < TimeSpan.FromSeconds(15),
         entersoftDatabase = entersoftSchema?.Data.Database,
+        entersoftTables = entersoftSchema?.Data.Objects.Count(o => o.Kind == "TABLE") ?? 0,
+        entersoftViews = entersoftSchema?.Data.Objects.Count(o => o.Kind == "VIEW") ?? 0,
         aiEnabled = router.Enabled, storeId, stores,
         aiUsage = usage.GetTodaySummary(router.Enabled ? cfg["AI:Model"] : null),
         today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTimeOffset.UtcNow, "Europe/Athens").DateTime)
@@ -146,12 +148,31 @@ app.MapPost("/api/library", async (string? source, LibraryDraft draft, SourceReg
     try
     {
         var ctx = sources.Get(source);
-        var db = (await ctx.Schema.Read(context.RequestAborted))?.Data.Database ?? SavedQueryPolicy.DatabaseName;
+        var db = (await ctx.Schema.Read(context.RequestAborted))?.Data.Database ?? (DataSources.Normalize(source) == DataSources.Entersoft ? "EntersoftDB" : SavedQueryPolicy.DatabaseName);
         return Results.Ok(await ctx.Library.Save(draft, context.RequestAborted, db));
     }
     catch (LibraryConflictException) { return Results.Conflict(new { error = "Η γνώση άλλαξε από άλλη καταχώριση. Ανανεώστε τη λίστα και αποθηκεύστε ξανά· το κείμενό σας παραμένει στη φόρμα." }); }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
     catch (IOException) { return Results.Json(new { error = "Δεν επιβεβαιώθηκε αποθήκευση. Ανανεώστε τη λίστα και επαναλάβετε με την ίδια καταχώριση." }, statusCode: 503); }
+}).RequireRateLimiting("write");
+app.MapPost("/api/library/import", async (string? source, LibraryImportRequest request, SourceRegistry sources, HttpContext context) =>
+{
+    if (request.Files is null || request.Files.Length == 0 || request.Files.Length > 50)
+        return Results.BadRequest(new { error = "Επιλέξτε από 1 έως 50 αρχεία (.md, .txt, .sql)." });
+    try
+    {
+        var ctx = sources.Get(source);
+        var db = (await ctx.Schema.Read(context.RequestAborted))?.Data.Database ?? (DataSources.Normalize(source) == DataSources.Entersoft ? "EntersoftDB" : SavedQueryPolicy.DatabaseName);
+        var drafts = request.Files.SelectMany(f =>
+            KnowledgeLibrary.ParseImportDocument(f.Content, request.ExpectedRevision, Path.GetFileNameWithoutExtension(f.FileName ?? ""),
+                string.IsNullOrWhiteSpace(f.FileName) ? "Μαζική εισαγωγή αρχείου" : $"Εισαγωγή: {Path.GetFileName(f.FileName)}"))
+            .ToArray();
+        var (snapshot, addedCount) = await ctx.Library.SaveBatch(drafts, request.ExpectedRevision, context.RequestAborted, db);
+        return Results.Ok(new { snapshot.Revision, snapshot.Entries, snapshot.Markdown, addedCount, parsedCount = drafts.Length });
+    }
+    catch (LibraryConflictException) { return Results.Conflict(new { error = "Η γνώση άλλαξε από άλλη καταχώριση. Ανανεώστε τη λίστα και επαναλάβετε την εισαγωγή." }); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    catch (IOException) { return Results.Json(new { error = "Δεν επιβεβαιώθηκε αποθήκευση. Επαναλάβετε την εισαγωγή." }, statusCode: 503); }
 }).RequireRateLimiting("write");
 app.MapGet("/api/library/markdown", async (string? source, SourceRegistry sources, HttpContext context) =>
     Results.File(Encoding.UTF8.GetBytes((await sources.ReadCombined(source, context.RequestAborted)).Markdown), "text/markdown; charset=utf-8",
@@ -178,7 +199,7 @@ app.MapPost("/api/ask", async (AskRequest request, JobBroker broker, IntentRoute
     var isEntersoft = sourceName == DataSources.Entersoft;
     var ctx = sources.Get(sourceName);
     var currentSchema = await ctx.Schema.Read(context.RequestAborted);
-    var targetDb = currentSchema?.Data.Database ?? SavedQueryPolicy.DatabaseName;
+    var targetDb = currentSchema?.Data.Database ?? (isEntersoft ? "EntersoftDB" : SavedQueryPolicy.DatabaseName);
     var librarySnapshot=await ctx.Library.Read(context.RequestAborted);
     var queries=librarySnapshot.Entries.Where(q=>q.Kind=="query" && q.Executable).Where(q=>{try { SavedQueryPolicy.Validate(q.Sql,targetDb);return true; } catch(ArgumentException) { return false; }}).ToArray();
     var parameters=request.Parameters ?? new Dictionary<string,string>();
@@ -260,3 +281,5 @@ app.MapPost("/api/ask", async (AskRequest request, JobBroker broker, IntentRoute
 app.Run();
 
 static bool Equal(string a, string b) => CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(a)), SHA256.HashData(Encoding.UTF8.GetBytes(b)));
+public record LibraryImportFile(string? FileName, string Content);
+public record LibraryImportRequest(LibraryImportFile[] Files, string ExpectedRevision);

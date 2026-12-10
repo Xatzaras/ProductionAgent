@@ -5,7 +5,7 @@ namespace ProductionAgent;
 public record KnownTable(string Schema, string Name, string[] Columns);
 public static class GeneratedQueryPolicy
 {
-    public const int MaxTables = 6;
+    public const int MaxTables = 20;
 
     // Conservative schema evidence from explicit examples, not guessed ERP field names.
     public static KnownTable[] Discover(IEnumerable<string> examples)

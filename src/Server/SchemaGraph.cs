@@ -151,6 +151,7 @@ public sealed class SchemaGraph
             {
                 if (obj.Kind == "TABLE" && objPkCols.Contains(col.Name)) continue;
                 if (col.Name.Equals("BZID", StringComparison.OrdinalIgnoreCase) ||
+                    col.Name.Equals("GID", StringComparison.OrdinalIgnoreCase) ||
                     col.Name.Equals("BZCODEID", StringComparison.OrdinalIgnoreCase) ||
                     col.Name.Equals("BZCOMPID", StringComparison.OrdinalIgnoreCase) ||
                     col.Name.Equals("BZFYEARID", StringComparison.OrdinalIgnoreCase) ||
@@ -162,6 +163,44 @@ public sealed class SchemaGraph
                 {
                     TryAdd(obj, col.Name, codeParent, codeTarget.Col, "αντιστοίχιση κωδικού");
                     continue;
+                }
+
+                // Match Entersoft <Name>GID or f<Name>GID against single-PK tables (e.g. fItemGID -> ESFIItem.GID).
+                if (col.Name.EndsWith("GID", StringComparison.OrdinalIgnoreCase) && col.Name.Length > 4)
+                {
+                    var rawStem = col.Name[..^3];
+                    var candidatesGid = rawStem.StartsWith("f", StringComparison.OrdinalIgnoreCase) && rawStem.Length > 3
+                        ? new[] { rawStem[1..], rawStem }
+                        : new[] { rawStem };
+                    var matchedGid = false;
+                    foreach (var s in candidatesGid)
+                    {
+                        if (s.Length < 3) continue;
+                        foreach (var candidateName in new[] { s, "ESFI" + s, "ESGO" + s, "ES" + s })
+                        {
+                            if (singlePkTables.TryGetValue(candidateName, out var esPk))
+                            {
+                                TryAdd(obj, col.Name, esPk.Table, esPk.PkColumn, "αντιστοίχιση Entersoft GID");
+                                matchedGid = true;
+                                break;
+                            }
+                        }
+                        if (matchedGid) break;
+                        if (s.Length >= 4)
+                        {
+                            var suffixMatches = singlePkTables.Values
+                                .Where(x => x.PkColumn.Equals("GID", StringComparison.OrdinalIgnoreCase) &&
+                                            x.Table.Name.EndsWith(s, StringComparison.OrdinalIgnoreCase))
+                                .ToArray();
+                            if (suffixMatches.Length == 1)
+                            {
+                                TryAdd(obj, col.Name, suffixMatches[0].Table, suffixMatches[0].PkColumn, "αντιστοίχιση Entersoft GID");
+                                matchedGid = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchedGid) continue;
                 }
 
                 // Match BZ<TableName>ID or <TableName>ID against single-PK tables (e.g. BZPRDTRADESID -> PRDTRADES.BZID).

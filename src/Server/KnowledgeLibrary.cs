@@ -75,36 +75,134 @@ public sealed class KnowledgeLibrary
         await gate.WaitAsync(ct);
         try
         {
-            Directory.CreateDirectory(directory);
-            // Cross-process writer exclusion, in addition to the in-process gate.
-            using var writerLock = new FileStream(Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            var current = await Read(ct);
-            var existing = current.Entries.FirstOrDefault(x => x.Id == entry.Id);
-            if (existing is not null)
+            return await WriteLocked(draft.ExpectedRevision, current =>
             {
-                if (existing == (entry with { CreatedAt = existing.CreatedAt })) return current;
-                throw new LibraryConflictException();
-            }
-            if (draft.ExpectedRevision != current.Revision) throw new LibraryConflictException();
-            var entries = current.Entries.Append(entry).ToArray();
-            var markdown = RenderAll(entries);
-            var baseKnowledge = await File.ReadAllTextAsync(Path.Combine(environment.ContentRootPath, "knowledge", "company-knowledge.md"), ct);
-            CompanyKnowledge.Parse(baseKnowledge); // Validate the actual base, not submitted text.
-            var revision = Guid.NewGuid().ToString("N");
-            var folder = Path.Combine(directory, "versions", revision);
-            Directory.CreateDirectory(folder);
-            await File.WriteAllTextAsync(Path.Combine(folder, "entries.json"), JsonSerializer.Serialize(entries, Json), new UTF8Encoding(false), ct);
-            await File.WriteAllTextAsync(Path.Combine(folder, "user-knowledge.md"), markdown, new UTF8Encoding(false), ct);
-            var temporary = Path.Combine(directory, revision + ".tmp");
-            try
-            {
-                await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(revision, Json), new UTF8Encoding(false), ct);
-                File.Move(temporary, Path.Combine(directory, "current.json"), true);
-            }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
-            return new(revision, entries, markdown);
+                var existing = current.Entries.FirstOrDefault(x => x.Id == entry.Id);
+                if (existing is not null)
+                {
+                    if (existing == (entry with { CreatedAt = existing.CreatedAt })) return null;
+                    throw new LibraryConflictException();
+                }
+                return current.Entries.Append(entry).ToArray();
+            }, ct);
         }
         finally { gate.Release(); }
+    }
+
+    public async Task<(LibrarySnapshot Snapshot, int AddedCount)> SaveBatch(IEnumerable<LibraryDraft> drafts, string expectedRevision, CancellationToken ct, string? allowedDatabaseOverride = null)
+    {
+        var targetDb = allowedDatabaseOverride ?? allowedDatabase;
+        var normalized = drafts.Select(d => Normalize(d, targetDb)).ToArray();
+        if (normalized.Length == 0) throw new ArgumentException("Δεν βρέθηκαν έγκυρες ενότητες ή queries για εισαγωγή.");
+        if (normalized.Length > 200) throw new ArgumentException("Μέγιστο 200 καταχωρίσεις ανά μαζική εισαγωγή.");
+
+        await gate.WaitAsync(ct);
+        try
+        {
+            var addedCount = 0;
+            var snapshot = await WriteLocked(expectedRevision, current =>
+            {
+                var list = current.Entries.ToList();
+                foreach (var entry in normalized)
+                {
+                    if (list.Any(e => e.Kind == entry.Kind && e.Title == entry.Title && e.Sql == entry.Sql && e.Content == entry.Content))
+                        continue;
+                    list.Add(entry);
+                    addedCount++;
+                }
+                return addedCount == 0 ? null : list.ToArray();
+            }, ct);
+            return (snapshot, addedCount);
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task<LibrarySnapshot> WriteLocked(string expectedRevision, Func<LibrarySnapshot, LibraryEntry[]?> buildEntries, CancellationToken ct)
+    {
+        Directory.CreateDirectory(directory);
+        // Cross-process writer exclusion, in addition to the in-process gate.
+        using var writerLock = new FileStream(Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var current = await Read(ct);
+        if (expectedRevision != current.Revision)
+        {
+            var pre = buildEntries(current);
+            if (pre is null) return current;
+            throw new LibraryConflictException();
+        }
+        var entries = buildEntries(current);
+        if (entries is null) return current;
+        var markdown = RenderAll(entries);
+        var baseKnowledge = await File.ReadAllTextAsync(Path.Combine(environment.ContentRootPath, "knowledge", "company-knowledge.md"), ct);
+        CompanyKnowledge.Parse(baseKnowledge); // Validate the actual base, not submitted text.
+        var revision = Guid.NewGuid().ToString("N");
+        var folder = Path.Combine(directory, "versions", revision);
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, "entries.json"), JsonSerializer.Serialize(entries, Json), new UTF8Encoding(false), ct);
+        await File.WriteAllTextAsync(Path.Combine(folder, "user-knowledge.md"), markdown, new UTF8Encoding(false), ct);
+        var temporary = Path.Combine(directory, revision + ".tmp");
+        try
+        {
+            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(revision, Json), new UTF8Encoding(false), ct);
+            File.Move(temporary, Path.Combine(directory, "current.json"), true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        return new(revision, entries, markdown);
+    }
+
+    public static LibraryDraft[] ParseImportDocument(string text, string expectedRevision, string? fallbackTitle = null, string source = "Μαζική εισαγωγή αρχείου")
+    {
+        var normalized = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        if (string.IsNullOrWhiteSpace(normalized)) return [];
+
+        var headings = Regex.Matches(normalized, @"(?m)^#{2,3}\s+(.+)$");
+        if (headings.Count == 0)
+        {
+            var fence = Regex.Match(normalized, @"```(?:sql|tsql)?\s*\n([\s\S]*?)```", RegexOptions.IgnoreCase);
+            var titleLine = normalized.Split('\n').FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.TrimStart('#', '-', ' ', '\t');
+            var title = ClampLine(string.IsNullOrWhiteSpace(fallbackTitle) ? (titleLine ?? "Εισαγόμενη γνώση") : fallbackTitle, 160);
+            if (fence.Success)
+            {
+                var sql = fence.Groups[1].Value.Trim();
+                var prose = normalized.Remove(fence.Index, fence.Length).Trim();
+                return [new(Guid.NewGuid(), "query", title, prose.Length == 0 ? $"Query: {title}" : prose, sql, "", "", "", source, expectedRevision)];
+            }
+            if (Regex.IsMatch(normalized, @"(?is)\A\s*(?:--[^\n]*\n\s*)*(?:WITH|SELECT)\b"))
+            {
+                var comments = string.Join("\n", normalized.Split('\n').TakeWhile(l => l.TrimStart().StartsWith("--")).Select(l => l.TrimStart().TrimStart('-').Trim()));
+                return [new(Guid.NewGuid(), "query", title, comments.Length > 0 ? comments : $"Εισαγόμενο SQL query: {title}", normalized, "", "", "", source, expectedRevision)];
+            }
+            return [new(Guid.NewGuid(), "knowledge", title, normalized, "", "", "", "", source, expectedRevision)];
+        }
+
+        var drafts = new List<LibraryDraft>();
+        for (var i = 0; i < headings.Count; i++)
+        {
+            var title = ClampLine(headings[i].Groups[1].Value.Trim(), 160);
+            if (string.IsNullOrWhiteSpace(title)) continue;
+            var start = headings[i].Index + headings[i].Length;
+            var end = i + 1 < headings.Count ? headings[i + 1].Index : normalized.Length;
+            var body = normalized[start..end].Trim();
+            if (body.Length == 0) continue;
+
+            var fence = Regex.Match(body, @"```(?:sql|tsql)?\s*\n([\s\S]*?)```", RegexOptions.IgnoreCase);
+            if (fence.Success)
+            {
+                var sql = fence.Groups[1].Value.Trim();
+                var prose = body.Remove(fence.Index, fence.Length).Trim();
+                drafts.Add(new(Guid.NewGuid(), "query", title, prose.Length == 0 ? $"Query: {title}" : prose, sql, "", "", "", source, expectedRevision));
+            }
+            else
+            {
+                drafts.Add(new(Guid.NewGuid(), "knowledge", title, body, "", "", "", "", source, expectedRevision));
+            }
+        }
+        return drafts.ToArray();
+    }
+
+    private static string ClampLine(string value, int max)
+    {
+        var single = string.Join(" ", value.Split([' ', '\n', '\r', '\t'], StringSplitOptions.RemoveEmptyEntries));
+        return single.Length <= max ? single : single[..max].TrimEnd();
     }
 
     private static string Quote(string value) => string.Join("\n", value.Split('\n').Select(x => "> " + x));

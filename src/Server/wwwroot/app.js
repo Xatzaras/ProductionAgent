@@ -43,10 +43,12 @@ function syncSourceBar() {
     $('scope-note').textContent = 'Η ημερομηνία αφορά τη ζήτηση στο demo και τα παραστατικά στη λειτουργία SQL. Το απόθεμα SQL είναι το τρέχον υπόλοιπο της ρυθμισμένης χρήσης.';
   } else if (lastStatus?.entersoftConnected) {
     $('scope-note').textContent = lastStatus.entersoftDatabase
-      ? `Ενεργός SQL connector για Entersoft · Βάση: ${lastStatus.entersoftDatabase}`
-      : 'Ενεργός SQL connector για Entersoft · Αναμονή συγχρονισμού σχήματος.';
+      ? `Ενεργός SQL connector για Entersoft · Βάση: ${lastStatus.entersoftDatabase} (${lastStatus.entersoftTables ?? 0} πίνακες · ${lastStatus.entersoftViews ?? 0} views)`
+      : 'Ενεργός SQL connector για Entersoft · Αναμονή συγχρονισμού σχήματος και views.';
   } else {
-    $('scope-note').textContent = 'Δεν έχει ρυθμιστεί ακόμη σύνδεση Entersoft DB. Συμπληρώστε τη από το «ProductionAgent Server» (Επιφάνεια Εργασίας) → «Ρυθμίσεις Entersoft DB».';
+    $('scope-note').textContent = lastStatus?.entersoftDatabase
+      ? `Αποθηκευμένο σχήμα Entersoft: ${lastStatus.entersoftDatabase} (${lastStatus.entersoftTables ?? 0} πίνακες · ${lastStatus.entersoftViews ?? 0} views) — αναμονή ενεργού connector.`
+      : 'Δεν έχει ρυθμιστεί ακόμη σύνδεση Entersoft DB. Συμπληρώστε τη από το «ProductionAgent Server» (Επιφάνεια Εργασίας) → «Entersoft DB ⚙».';
   }
 }
 function switchChatSource(nextSource) {
@@ -818,6 +820,23 @@ $('download-knowledge').addEventListener('click',async()=>{
     const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download=trainingSource==='entersoft'?'entersoft-ai-knowledge.md':'ai-knowledge.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   } catch(e){$('library-notice').textContent=e.message;}
   finally{setLibraryBusy(false);}
+});
+$('import-knowledge').addEventListener('click',()=>{ if(!libraryBusy) $('import-files').click(); });
+$('import-files').addEventListener('change',async e=>{
+  const files=[...(e.target.files||[])]; e.target.value='';
+  if(!files.length || libraryBusy) return;
+  setLibraryBusy(true); $('library-notice').textContent='Ανάγνωση και εισαγωγή αρχείων…';
+  try{
+    if(!libraryReady) await loadLibrary();
+    const items=await Promise.all(files.map(async f=>({fileName:f.name, content:await f.text()})));
+    const result=await api('/api/library/import'+sourceSuffix(trainingSource), {files:items, expectedRevision:libraryRevision});
+    renderLibrary(result);
+    $('library-notice').textContent=result.addedCount>0
+      ? `Εισήχθησαν ${result.addedCount} νέες καταχωρίσεις (${trainingSource==='entersoft'?'Entersoft ERP':'Παραγωγή'}).`
+      : 'Όλες οι ενότητες των αρχείων υπήρχαν ήδη στη γνώση.';
+    Promise.allSettled([loadKnowledge(),loadQueryCatalog()]);
+  }catch(err){ showLibraryError(err); }
+  finally{ setLibraryBusy(false); }
 });
 $('logout').addEventListener('click',()=>{
   libraryReady=false;libraryRevision='empty';$('library-list').replaceChildren();$('library-count').textContent='';$('library-notice').textContent='';$('library-form').reset();

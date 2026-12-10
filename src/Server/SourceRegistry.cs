@@ -12,13 +12,14 @@ public sealed class SourceRegistry
 {
     public sealed record Context(string Source, SchemaCatalog Schema, KnowledgeLibrary Library, CompanyKnowledge? Company);
 
-    private const string EntersoftCoreMarkdown = """
+    private const string DefaultEntersoftCoreMarkdown = """
         # Entersoft ERP · Βάση γνώσης
 
         Αυτός ο χώρος αφορά αποκλειστικά ερωτήματα, σχήμα βάσης και αποθηκευμένες γνώσεις για το **Entersoft ERP** (ξεχωριστό από το σύστημα παραγωγής `OdyKasidis24_db`).
         Χρησιμοποιείτε μόνο τους πίνακες, views, στήλες και σχέσεις που περιλαμβάνονται στο συγχρονισμένο σχήμα του Entersoft ERP.
         """;
 
+    private readonly IWebHostEnvironment environment;
     private readonly Context production;
     private readonly Context entersoft;
 
@@ -29,6 +30,7 @@ public sealed class SourceRegistry
         KnowledgeLibrary productionLibrary,
         CompanyKnowledge companyKnowledge)
     {
+        this.environment = environment;
         var baseDir = Path.GetFullPath(configuration["Knowledge:Directory"] ??
             Path.Combine(environment.ContentRootPath, "App_Data", "knowledge"));
         production = new(DataSources.Production, productionSchema, productionLibrary, companyKnowledge);
@@ -46,17 +48,27 @@ public sealed class SourceRegistry
     {
         var ctx = Get(source);
         if (ctx.Company is not null) return await ctx.Company.ReadCore(ct);
-        var rev = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(EntersoftCoreMarkdown)))[..12];
-        return new("entersoft-core", rev, EntersoftCoreMarkdown, [], []);
+        var coreText = await ReadEntersoftCoreMarkdown(ct);
+        var rev = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(coreText)))[..12];
+        return new("knowledge/entersoft-knowledge.md", rev, coreText, [], []);
     }
 
     public async Task<KnowledgeSnapshot> ReadCombined(string? source, CancellationToken ct = default)
     {
         var ctx = Get(source);
         if (ctx.Company is not null) return await ctx.Company.Read(ct);
+        var coreText = await ReadEntersoftCoreMarkdown(ct);
         var additions = await ctx.Library.Read(ct);
-        var combined = EntersoftCoreMarkdown + "\n\n" + additions.Markdown;
+        var combined = coreText + "\n\n" + additions.Markdown;
         var rev = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(combined)))[..12];
-        return new($"entersoft-core + user-knowledge.md ({additions.Revision})", rev, combined, [], []);
+        return new($"knowledge/entersoft-knowledge.md + user-knowledge.md ({additions.Revision})", rev, combined, [], []);
+    }
+
+    private async Task<string> ReadEntersoftCoreMarkdown(CancellationToken ct)
+    {
+        var path = Path.Combine(environment.ContentRootPath, "knowledge", "entersoft-knowledge.md");
+        if (!File.Exists(path)) return DefaultEntersoftCoreMarkdown;
+        var text = await File.ReadAllTextAsync(path, Encoding.UTF8, ct);
+        return string.IsNullOrWhiteSpace(text) ? DefaultEntersoftCoreMarkdown : text;
     }
 }

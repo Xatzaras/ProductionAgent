@@ -10,8 +10,7 @@ namespace ProductionAgent.Server;
 public record RetrievedKnowledge(KnowledgeSnapshot Knowledge,LibraryEntry[] Queries,KnownTable[] Schema,int SelectedEntries,int SelectedObjects);
 public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory clients,AiUsageTracker? usage=null)
 {
-    private sealed record CachedGraph(string Revision,SchemaGraph Graph);
-    private CachedGraph? cachedGraph;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string,SchemaGraph> cachedGraphs=new(StringComparer.Ordinal);
     // This bounds an individual model request, not the persisted library.
     public const int ContextBudget=96000;
     public static string Normalize(string value)=>new string(value.Normalize(NormalizationForm.FormD).Where(c=>CharUnicodeInfo.GetUnicodeCategory(c)!=UnicodeCategory.NonSpacingMark).ToArray()).ToLowerInvariant();
@@ -134,14 +133,8 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
         return new(context,queries,known.ToArray(),includedEntries.Count,includedObjects.Count);
     }
 
-    private SchemaGraph GetGraph(SchemaSnapshot schema)
-    {
-        var current=Volatile.Read(ref cachedGraph);
-        if(current is not null && current.Revision==schema.Revision) return current.Graph;
-        var built=SchemaGraph.Build(schema.Data);
-        Volatile.Write(ref cachedGraph,new CachedGraph(schema.Revision,built));
-        return built;
-    }
+    private SchemaGraph GetGraph(SchemaSnapshot schema) =>
+        cachedGraphs.GetOrAdd(schema.Revision,_=>SchemaGraph.Build(schema.Data));
 
     private static readonly HashSet<string> BoilerplateFkColumns=new(StringComparer.OrdinalIgnoreCase){"BZCOMPID","BZFYEARID","BZBRAID","BZINSUSERID","BZMODUSERID"};
     private static string DescribeCompact(SchemaObject item,int maxDefinitionChars)
