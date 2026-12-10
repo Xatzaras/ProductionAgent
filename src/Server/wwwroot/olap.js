@@ -5,9 +5,19 @@
   const numberFmt = new Intl.NumberFormat('el-GR', { maximumFractionDigits: 4 });
   const normText = v => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
-  function baseSqlType(t) {
-    return String(t || '').trim().replace(/\(.*\)$/, '').trim();
-  }
+  const baseSqlType = t => String(t || '').trim().replace(/\(.*\)$/, '').trim();
+  const colLabel = (table, idx) => (table?.columnMeta?.[idx]?.label) || table?.columns?.[idx] || ('Στήλη ' + (idx + 1));
+  const colDesc = (table, idx) => table?.columnMeta?.[idx]?.description || '';
+  const colMetaLine = (table, idx) => {
+    const raw = table?.columns?.[idx] || '';
+    const sqlType = table?.types?.[idx] || '';
+    return raw ? (sqlType ? `Πεδίο SQL: ${raw} · ${sqlType}` : `Πεδίο SQL: ${raw}`) : '';
+  };
+  const colTip = (table, idx, extra) => ({
+    title: colLabel(table, idx),
+    body: [colDesc(table, idx), extra].filter(Boolean).join('\n'),
+    meta: colMetaLine(table, idx)
+  });
   function isNumericCol(table, colIdx) {
     const t = table.types && table.types[colIdx];
     if (t && NUMERIC_SQL.test(baseSqlType(t))) return true;
@@ -191,22 +201,32 @@
     const showRowTotal = hasSplitCols && !omitRowTotal;
     const effectiveMeasures = measures.length ? measures : [];
 
-    const headers = [], types = [];
+    const headers = [], headerMeta = [], types = [];
     if (rowFields.length) {
-      rowFields.forEach(idx => { headers.push(table.columns[idx]); types.push('nvarchar'); });
+      rowFields.forEach(idx => {
+        headers.push(colLabel(table, idx));
+        headerMeta.push(colTip(table, idx, 'Ομαδοποίηση γραμμών OLAP · Κλικ για ταξινόμηση'));
+        types.push('nvarchar');
+      });
     } else {
-      headers.push('Σύνολο'); types.push('nvarchar');
+      headers.push('Σύνολο');
+      headerMeta.push({ title: 'Σύνολο', body: 'Συνοπτική γραμμή όλων των εγγραφών του πίνακα.', meta: 'Κλικ για ταξινόμηση' });
+      types.push('nvarchar');
     }
     colKeys.forEach(ck => {
       effectiveMeasures.forEach(m => {
-        const mLabel = `${table.columns[m.col]} (${AGG_LABELS[m.agg]})`;
+        const lbl = colLabel(table, m.col);
+        const mLabel = `${lbl} (${AGG_LABELS[m.agg]})`;
         headers.push(ck.label ? `${ck.label} · ${mLabel}` : mLabel);
+        headerMeta.push(colTip(table, m.col, `Υπολογισμός OLAP: ${AGG_LABELS[m.agg]}${ck.label ? ' για «' + ck.label + '»' : ''} · Κλικ για ταξινόμηση`));
         types.push('decimal');
       });
     });
     if (showRowTotal) {
       effectiveMeasures.forEach(m => {
-        headers.push(`Σύνολο · ${table.columns[m.col]} (${AGG_LABELS[m.agg]})`);
+        const lbl = colLabel(table, m.col);
+        headers.push(`Σύνολο · ${lbl} (${AGG_LABELS[m.agg]})`);
+        headerMeta.push(colTip(table, m.col, `Οριζόντιο σύνολο (${AGG_LABELS[m.agg]}) σε όλες τις στήλες · Κλικ για ταξινόμηση`));
         types.push('decimal');
       });
     }
@@ -270,6 +290,7 @@
 
     return {
       headers,
+      headerMeta,
       types,
       rows: builtRows,
       totalRow: { display: totalDisplay, raw: totalRaw },
@@ -333,7 +354,7 @@
     const filterColSelect = document.createElement('select');
     filterColSelect.setAttribute('aria-label', 'Στήλη φίλτρου OLAP');
     filterColSelect.append(new Option('Όλες οι στήλες', '-1'));
-    table.columns.forEach((c, idx) => filterColSelect.append(new Option(c, String(idx))));
+    table.columns.forEach((c, idx) => filterColSelect.append(new Option(colLabel(table, idx), String(idx))));
     const filterInput = document.createElement('input');
     filterInput.type = 'search';
     filterInput.placeholder = 'Γρήγορο φίλτρο τιμών πριν τα αθροίσματα…';
@@ -346,7 +367,7 @@
     filterRow.append(filterColSelect, filterInput, resetBtn, metaLabel);
 
     const tableHost = document.createElement('div');
-    tableHost.className = wrapClass + ' olap-table-host';
+    tableHost.className = wrapClass + ' olap-table-host erp-grid';
 
     builder.append(fieldsBox, zonesGrid, filterRow);
     root.append(builder, tableHost);
@@ -388,7 +409,8 @@
         chip.addEventListener('dragstart', () => { dragPayload = { col: idx, fromZone: 'pool', fromIndex: -1 }; });
 
         const label = document.createElement('span');
-        label.textContent = (numeric ? '# ' : '') + name;
+        label.textContent = (numeric ? '# ' : '') + colLabel(table, idx);
+        if (global.HoverTip) global.HoverTip.bind(label, () => colTip(table, idx));
         const quickAdd = document.createElement('span');
         quickAdd.className = 'olap-quick-add';
         [['rows', '+Γ', 'Προσθήκη στις Γραμμές'], ['cols', '+Σ', 'Προσθήκη στις Στήλες'], ['values', '+Τ', 'Προσθήκη στις Τιμές']].forEach(([zone, txt, tip]) => {
@@ -422,7 +444,8 @@
         pill.addEventListener('dragstart', () => { dragPayload = { col: colIdx, fromZone: zoneKey, fromIndex: idx }; });
 
         const name = document.createElement('span');
-        name.textContent = table.columns[colIdx];
+        name.textContent = colLabel(table, colIdx);
+        if (global.HoverTip) global.HoverTip.bind(name, () => colTip(table, colIdx));
         pill.append(name);
 
         if (zoneKey === 'values') {
@@ -461,9 +484,11 @@
       const hr = document.createElement('tr');
       currentPivot.headers.forEach((h, i) => {
         const th = document.createElement('th');
-        th.className = 'olap-sort-th' + (state.sortCol === i ? ' sorted' : '');
+        th.className = 'olap-sort-th th-has-tip' + (state.sortCol === i ? ' sorted' : '');
+        const tip = currentPivot.headerMeta?.[i];
         th.textContent = h + (state.sortCol === i ? (state.sortDir === 'asc' ? ' ▲' : ' ▼') : '');
-        th.title = 'Κλικ για ταξινόμηση';
+        if (tip && global.HoverTip) global.HoverTip.bind(th, () => tip);
+        else th.title = 'Κλικ για ταξινόμηση';
         th.addEventListener('click', () => {
           if (state.sortCol === i) state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
           else { state.sortCol = i; state.sortDir = currentPivot.types[i] === 'decimal' ? 'desc' : 'asc'; }
@@ -473,12 +498,17 @@
       });
       thead.append(hr);
 
+      const isDiffCol = currentPivot.headers.map(h => /(?:διαφ|αποκλ|ελλειψ|diff|shortage)/i.test(String(h || '')));
       const tbody = document.createElement('tbody');
       currentPivot.rows.forEach(r => {
         const tr = document.createElement('tr');
         r.display.forEach((val, ci) => {
           const td = document.createElement('td');
           if (currentPivot.types[ci] === 'decimal') td.className = 'olap-num';
+          if (isDiffCol[ci]) {
+            const rawNum = parseNum(r.raw[ci]);
+            if (rawNum !== null && Math.abs(rawNum) > 1e-9) td.classList.add('cell-diff-alert');
+          }
           td.textContent = val;
           tr.append(td);
         });
@@ -491,6 +521,10 @@
       currentPivot.totalRow.display.forEach((val, ci) => {
         const td = document.createElement('td');
         if (currentPivot.types[ci] === 'decimal') td.className = 'olap-num';
+        if (isDiffCol[ci]) {
+          const rawNum = parseNum(currentPivot.totalRow.raw[ci]);
+          if (rawNum !== null && Math.abs(rawNum) > 1e-9) td.classList.add('cell-diff-alert');
+        }
         td.textContent = val;
         fr.append(td);
       });

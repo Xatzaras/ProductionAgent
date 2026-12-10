@@ -485,4 +485,25 @@ Check("KnowledgeLibrary ParseImportDocument and SaveBatch import Markdown and SQ
     var (snap2,added2)=batchLib.SaveBatch(KnowledgeLibrary.ParseImportDocument(md,snap.Revision,null,"entersoft-pack.md"),snap.Revision,CancellationToken.None,"ES00Kasidis").GetAwaiter().GetResult();
     Assert(added2==0 && snap2.Revision==snap.Revision);
 });
+Check("ColumnPresenter and QueryAnswer produce user-friendly Greek headers and hover descriptions",()=>{
+    var entry=new LibraryEntry(Guid.NewGuid(),"query","Πωλήσεις vs Παραγγελίες","Σύγκριση παραγγελίας και παράδοσης πελάτη","SELECT Name, ADCode2, LgnDiffBasicMU1 FROM dbo.ESFILineItem","","","Test","",DateTimeOffset.UtcNow,true);
+    var tbl=new QueryTable(scope,"user-test","rev",DateTimeOffset.UtcNow,["Name","ADCode2","LgnDiffBasicMU1","CustomAmountKg"],["nvarchar","nvarchar","decimal","decimal"],new(){new string?[]{"ΜΕΤΡΟ","ΤΔΑ-1","-2.50","10"}});
+    var defaults=ColumnPresenter.BuildDefaults(entry,tbl);
+    Assert(defaults[0].Label=="Επωνυμία Πελάτη" && defaults[1].Label.Contains("ΠΔΣ") && defaults[2].Label.Contains("Διαφ.") && defaults[3].Description.Contains("CustomAmountKg"));
+    var aiJson=FakeAiClients.Response(new {
+        summary="Βρέθηκε 1 απόκλιση για τον πελάτη ΜΕΤΡΟ.",
+        columns=new[]{
+            new {name="Name",label="Πελάτης",description="Επωνυμία του πελάτη στο Entersoft."},
+            new {name="LgnDiffBasicMU1",label="Απόκλιση Πώλησης–Παραγγελίας (ΚΙΛ)",description="Διαφορά ποσότητας στη βασική μονάδα μέτρησης."}
+        }
+    });
+    var summaryRes=new QueryAnswer(aiConfig,new FakeAiClients(_=>Task.FromResult(aiJson))).SummarizeDetailed("Πελάτης ΜΕΤΡΟ",entry,tbl,CancellationToken.None).GetAwaiter().GetResult();
+    Assert(summaryRes.Summary.Contains("ΜΕΤΡΟ") && summaryRes.Columns[0].Label=="Πελάτης" && summaryRes.Columns[1].Label.Contains("ΠΔΣ") && summaryRes.Columns[2].Label=="Απόκλιση Πώλησης–Παραγγελίας (ΚΙΛ)");
+});
+Check("EntersoftCatalog preset validates under SavedQueryPolicy with reserved date bounds only",()=>{
+    var preset=EntersoftCatalog.TryGetPreset(EntersoftCatalog.ParPdsoTimDiffsId);
+    Assert(preset is not null && preset.Title=="Διαφορές μεταξύ ΠΑΡ-ΠΔΣΟ-ΤΙΜ");
+    var reqParams=SavedQueryPolicy.Validate(preset!.Sql,"ES00Kasidis").Where(p=>!SavedQueryPolicy.Reserved.Contains(p,StringComparer.OrdinalIgnoreCase)).ToArray();
+    Assert(reqParams.Length==0 && preset.Sql.Contains("@From") && preset.Sql.Contains("@To"));
+});
 Console.WriteLine($"{passed} checks passed.");

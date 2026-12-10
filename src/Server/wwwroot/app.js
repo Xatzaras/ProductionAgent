@@ -1,5 +1,74 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const HoverTip = (() => {
+  let box = null, titleEl = null, bodyEl = null, metaEl = null, activeAnchor = null;
+  function ensure() {
+    if (box) return;
+    box = document.createElement('div');
+    box.id = 'hover-tip'; box.className = 'hover-tip'; box.hidden = true; box.setAttribute('role', 'tooltip');
+    titleEl = document.createElement('div'); titleEl.className = 'hover-tip-title';
+    bodyEl = document.createElement('div'); bodyEl.className = 'hover-tip-body';
+    metaEl = document.createElement('div'); metaEl.className = 'hover-tip-meta';
+    box.append(titleEl, bodyEl, metaEl);
+    document.body.append(box);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
+  }
+  function position(anchor) {
+    if (!box || box.hidden) return;
+    const rect = anchor.getBoundingClientRect();
+    const tipRect = box.getBoundingClientRect();
+    const pad = 10;
+    let left = Math.min(window.innerWidth - tipRect.width - pad, Math.max(pad, rect.left + Math.min(rect.width / 2, 40) - 24));
+    let top = rect.bottom + 8;
+    if (top + tipRect.height + pad > window.innerHeight && rect.top - tipRect.height - 8 > pad) {
+      top = rect.top - tipRect.height - 8;
+    }
+    box.style.left = Math.round(left) + 'px';
+    box.style.top = Math.round(Math.max(pad, top)) + 'px';
+  }
+  function show(anchor, data) {
+    if (!data || (!data.title && !data.body)) return;
+    ensure();
+    activeAnchor = anchor;
+    titleEl.textContent = data.title || ''; titleEl.hidden = !data.title;
+    bodyEl.textContent = data.body || ''; bodyEl.hidden = !data.body;
+    metaEl.textContent = data.meta || ''; metaEl.hidden = !data.meta;
+    box.hidden = false;
+    position(anchor);
+  }
+  function hide() {
+    activeAnchor = null;
+    if (box) box.hidden = true;
+  }
+  function bind(el, getter) {
+    el.addEventListener('mouseenter', () => show(el, getter()));
+    el.addEventListener('focusin', () => show(el, getter()));
+    el.addEventListener('mouseleave', () => { if (activeAnchor === el) hide(); });
+    el.addEventListener('focusout', () => { if (activeAnchor === el) hide(); });
+  }
+  return { bind, hide };
+})();
+window.HoverTip = HoverTip;
+const staticStockColTips = [
+  { title: 'Είδος', body: 'Ονομασία και εσωτερικός κωδικός του προϊόντος/υλικού που συμμετέχει στον έλεγχο.' },
+  { title: 'Μονάδα Μέτρησης', body: 'Μονάδα μέτρησης (π.χ. ΚΙΛ, ΤΕΜ) — κάθε γραμμή συγκρίνει μόνο ποσότητες της ίδιας μονάδας.' },
+  { title: 'Τρέχον Υπόλοιπο', body: 'Διαθέσιμο απόθεμα στον επιλεγμένο αποθηκευτικό χώρο κατά την εκτέλεση του ελέγχου.' },
+  { title: 'Ημερήσια Ζήτηση', body: 'Αθροιστική ποσότητα από τις παραγγελίες πελατών για την επιλεγμένη ημερομηνία.' },
+  { title: 'Έλλειψη', body: 'Ποσότητα που λείπει για να καλυφθεί η ζήτηση (μόνο όταν η ζήτηση υπερβαίνει το υπόλοιπο).' },
+  { title: 'Κατάσταση Επάρκειας', body: 'Δείχνει αν το υπόλοιπο καλύπτει τη ζήτηση, αν υπάρχει έλλειψη ή αν λείπουν στοιχεία.' },
+  { title: 'Σχετικές Παραγγελίες', body: 'Αριθμοί παραστατικών/παραγγελιών που δημιουργούν τη συγκεκριμένη ζήτηση.' }
+];
+document.querySelectorAll('#stock-table thead th').forEach((th, idx) => {
+  const tip = staticStockColTips[idx];
+  if (!tip) return;
+  th.classList.add('th-has-tip');
+  const dot = document.createElement('span'); dot.className = 'col-info-dot'; dot.textContent = '?'; dot.setAttribute('aria-hidden', 'true');
+  const wrap = document.createElement('span'); wrap.className = 'th-tip-head';
+  const txt = document.createElement('span'); txt.textContent = th.textContent;
+  wrap.append(txt, dot); th.replaceChildren(wrap);
+  HoverTip.bind(th, () => tip);
+});
 let token = '', busy = false, aiEnabled = false, pollTimer;
 let libraryBusy=false, libraryReady=false, libraryRevision='empty', draftId=crypto.randomUUID();
 let stores = [];
@@ -13,15 +82,15 @@ let chatHistory = chatSessions.production.history;
 const sourceSuffix = src => src === 'entersoft' ? '?source=entersoft' : '';
 const views = {
   production: {
-    header: 'ΛΕΙΤΟΥΡΓΙΚΗ ΕΙΚΟΝΑ / ΠΑΡΑΓΩΓΗ',
-    eyebrow: 'PRODUCTION INTELLIGENCE',
+    header: 'ODYSSEUS / ΛΕΙΤΟΥΡΓΙΚΗ ΕΙΚΟΝΑ',
+    eyebrow: 'ODYSSEUS INTELLIGENCE',
     title: 'Η εικόνα πριν την απόφαση.',
     subtitle: 'Ελέγξτε το απόθεμα. Εντοπίστε τις ελλείψεις. Δείτε τι χρειάζεται προσοχή.'
   },
   entersoft: {
     header: 'ENTERSOFT ERP / ΕΡΩΤΗΜΑΤΑ ΒΑΣΗΣ',
     eyebrow: 'ENTERSOFT ERP INTELLIGENCE',
-    title: 'Βοηθός Entersoft ERP.',
+    title: 'AI επόπτης · Entersoft.',
     subtitle: 'Ρωτήστε ελεύθερα για δεδομένα, πελάτες, παραστατικά, είδη και πίνακες της βάσης Entersoft.'
   },
   training: {
@@ -35,7 +104,8 @@ function syncSourceBar() {
   const isEnt = activeSource === 'entersoft';
   $('store-field').hidden = isEnt;
   $('quick-actions').hidden = isEnt;
-  $('assistant-title').textContent = isEnt ? 'Βοηθός Entersoft ERP' : 'Βοηθός παραγωγής';
+  if ($('entersoft-quick-actions')) $('entersoft-quick-actions').hidden = !isEnt;
+  $('assistant-title').textContent = isEnt ? 'AI επόπτης · Entersoft' : 'AI επόπτης · Odysseus';
   $('question').placeholder = isEnt
     ? 'Ρωτήστε για το Entersoft ERP (πελάτες, παραστατικά, είδη, κινήσεις)… (Enter για αποστολή, Shift+Enter για νέα γραμμή)'
     : 'Ρωτήστε για την παραγωγή, τις συνταγές, τα είδη ή το απόθεμα… (Enter για αποστολή, Shift+Enter για νέα γραμμή)';
@@ -157,7 +227,7 @@ $('question').addEventListener('keydown',e=>{ if(e.key==='Enter' && !e.shiftKey 
 $('clear-chat').addEventListener('click',()=>{ clearChatHistory(); $('results').hidden=true; $('empty').hidden=false; notice(''); });
 document.querySelectorAll('[data-operation]').forEach(button=>button.addEventListener('click',()=>run(button.dataset.operation)));
 ['date','store'].forEach(id=>$(id).addEventListener('change',()=>{ $('results').hidden=true; $('empty').hidden=false; notice(''); }));
-const quickLabels={coverage:'Επάρκεια αποθέματος',shortages:'Είδη με έλλειψη',stock:'Υπόλοιπα ειδών'};
+const quickLabels={coverage:'Επάρκεια αποθέματος',shortages:'Είδη με έλλειψη',stock:'Υπόλοιπα ειδών','es-par-pdso-tim-diffs':'Διαφορές μεταξύ ΠΑΡ-ΠΔΣΟ-ΤΙΜ'};
 function clearChatHistory() {
   chatHistory=[]; chatSessions[activeSource].history=chatHistory; chatSessions[activeSource].nodes=[];
   $('chat-log').replaceChildren(); $('chat-log').hidden=true; $('clear-chat').hidden=true;
@@ -172,12 +242,83 @@ function appendUserMessage(text, date, storeId) {
   meta.textContent=`${timestamp(new Date().toISOString())} · ${storeLabel(storeId)} · ${date}`;
   msg.append(body,meta); $('chat-log').append(msg); scrollChat();
 }
-function buildTableElement(columns, types, rows) {
-  const wrap=document.createElement('div'); wrap.className='chat-table-wrap';
+function getColLabel(table, idx) {
+  return (table?.columnMeta?.[idx]?.label) || table?.columns?.[idx] || ('Στήλη ' + (idx + 1));
+}
+function getColTip(columns, types, columnMeta, idx) {
+  const raw = columns[idx] || ('Στήλη ' + (idx + 1));
+  const meta = columnMeta?.[idx];
+  const label = meta?.label || raw;
+  const sqlType = types?.[idx] || '';
+  return {
+    title: label,
+    body: meta?.description || (sqlType ? `Πεδίο βάσης «${raw}» (τύπος ${sqlType}).` : `Πεδίο βάσης «${raw}».`),
+    meta: sqlType ? `Πεδίο SQL: ${raw} · ${sqlType}` : `Πεδίο SQL: ${raw}`
+  };
+}
+function getExportColumns(table) {
+  return (table.columns || []).map((_, i) => getColLabel(table, i));
+}
+const isNumericSqlType = t => /^(?:tinyint|smallint|int|bigint|decimal|numeric|float|real|money|smallmoney)(?:\(|$)/i.test(String(t || '').trim());
+const isDiffCol = (raw, label) => /(?:diff|shortage|deviation|διαφ|αποκλ|ελλειψ)/i.test(String(raw || '') + ' ' + String(label || ''));
+function parseCellNum(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  let s = String(v).trim().replace(/\s+/g, '');
+  if (!s) return null;
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)$/.test(s)) s = s.replaceAll('.', '').replace(',', '.');
+  else if (/^-?\d+,\d+$/.test(s)) s = s.replace(',', '.');
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+function formatGridCell(value, sqlType, diffCol) {
+  if (value === null || value === undefined) return { text: 'NULL', isNum: false, isDiffAlert: false, rawTitle: '' };
+  const rawStr = String(value);
+  const midMatch = rawStr.match(/^(\d{4})-(\d{2})-(\d{2})T00:00:00(?:\.0+)?(?:Z|[+-]\d{2}:\d{2})?$/);
+  if (midMatch) return { text: `${midMatch[3]}/${midMatch[2]}/${midMatch[1]}`, isNum: false, isDiffAlert: false, rawTitle: rawStr };
+  const dtMatch = rawStr.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/);
+  if (dtMatch && /date|time/i.test(sqlType || '')) return { text: `${dtMatch[3]}/${dtMatch[2]}/${dtMatch[1]} ${dtMatch[4]}`, isNum: false, isDiffAlert: false, rawTitle: rawStr };
+  const numericCol = isNumericSqlType(sqlType) || diffCol;
+  if (numericCol) {
+    const n = parseCellNum(value);
+    if (n !== null) {
+      const isInt = /^(?:tinyint|smallint|int|bigint)(?:\(|$)/i.test(String(sqlType || '').trim());
+      const formatted = new Intl.NumberFormat('el-GR', { minimumFractionDigits: diffCol ? 2 : 0, maximumFractionDigits: isInt ? 0 : 4 }).format(n);
+      return { text: formatted, isNum: true, isDiffAlert: Boolean(diffCol && Math.abs(n) > 1e-9), rawTitle: '' };
+    }
+  }
+  return { text: rawStr, isNum: false, isDiffAlert: false, rawTitle: rawStr.length > 34 ? rawStr : '' };
+}
+function buildTableElement(columns, types, rows, columnMeta) {
+  const wrap=document.createElement('div'); wrap.className='chat-table-wrap erp-grid';
   const table=document.createElement('table'),head=document.createElement('thead'),header=document.createElement('tr'),body=document.createElement('tbody');
-  columns.forEach((c,i)=>{const th=document.createElement('th');th.textContent=c||'Στήλη '+(i+1);if(types&&types[i])th.title=types[i];header.append(th);});
+  const colFlags=columns.map((c,i)=>{
+    const th=document.createElement('th'); th.className='th-has-tip'; th.tabIndex=0;
+    const tip=getColTip(columns, types, columnMeta, i);
+    const inner=document.createElement('span'); inner.className='th-tip-head';
+    const textSpan=document.createElement('span'); textSpan.textContent=tip.title;
+    const dot=document.createElement('span'); dot.className='col-info-dot'; dot.textContent='?'; dot.setAttribute('aria-hidden','true');
+    inner.append(textSpan, dot); th.append(inner);
+    th.setAttribute('aria-label', tip.title + ': ' + tip.body);
+    HoverTip.bind(th, ()=>tip);
+    header.append(th);
+    return { sqlType: types?.[i] || '', diffCol: isDiffCol(c, tip.title) };
+  });
   head.append(header);
-  rows.forEach(row=>{const tr=document.createElement('tr');row.forEach(value=>{const td=document.createElement('td');td.textContent=value===null?'NULL':value;tr.append(td);});body.append(tr);});
+  rows.forEach(row=>{
+    const tr=document.createElement('tr');
+    row.forEach((value,ci)=>{
+      const td=document.createElement('td');
+      const flag=colFlags[ci] || { sqlType: '', diffCol: false };
+      const cell=formatGridCell(value, flag.sqlType, flag.diffCol);
+      td.textContent=cell.text;
+      if(cell.isNum) td.classList.add('cell-num');
+      if(cell.isDiffAlert) td.classList.add('cell-diff-alert');
+      if(cell.rawTitle) td.title=cell.rawTitle;
+      tr.append(td);
+    });
+    body.append(tr);
+  });
   table.append(head,body); wrap.append(table); return wrap;
 }
 function appendChatDetails(container, title, contentBuilder) {
@@ -186,19 +327,30 @@ function appendChatDetails(container, title, contentBuilder) {
   details.append(summary); contentBuilder(details); container.append(details);
 }
 async function downloadExcel(table, title) {
-  const response=await fetch('/api/export/excel',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({title:title||'Αποτελέσματα',columns:table.columns,types:table.types||null,rows:table.rows}),signal:AbortSignal.timeout(60000)});
+  const columns = table.useRawColumns ? table.columns : getExportColumns(table);
+  const response=await fetch('/api/export/excel',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({title:title||'Αποτελέσματα',columns,types:table.types||null,rows:table.rows}),signal:AbortSignal.timeout(60000)});
   if(!response.ok){ let err={}; try{err=await response.json();}catch{} throw new Error(err.error||'Αποτυχία εξαγωγής Excel.'); }
   const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');
   link.href=url;link.download='production-results.xlsx';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+function buildTableExplainTip(table, title) {
+  const tm=table?.tableMeta;
+  const desc=tm?.summary ? tm.summary.split(/(?<=[.!?;])\s+/)[0] : '';
+  const body=[tm?.description && tm.description!==title ? tm.description : '', desc, `Σύνολο εγγραφών: ${table.rows.length}${tm?.scope ? ' · Ημ/νία: '+tm.scope : ''}`].filter(Boolean).join('\n');
+  return { title: tm?.title || title || 'Αποτελέσματα ερωτήματος', body: body || 'Περάστε το ποντίκι πάνω από κάθε κεφαλίδα στήλης για αναλυτική εξήγηση.', meta: 'Επεξήγηση πίνακα' };
+}
 function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
   const container=document.createElement('div');
   const toolbar=document.createElement('div');toolbar.className='chat-table-bar';
+  const infoWrap=document.createElement('div');infoWrap.style.cssText='display:flex;align-items:center;gap:8px;flex-wrap:wrap';
   const info=document.createElement('span');info.className='muted';
   const total=table.rows.length;
   const normalInfoText=()=>shownAll || total<=initialLimit ? `${total} εγγραφές` : `Εμφανίζονται οι πρώτες ${initialLimit} από ${total} γραμμές`;
   let shownAll=total<=initialLimit, viewMode='normal', olapInstance=null;
   info.textContent=normalInfoText();
+  const explainPill=document.createElement('span'); explainPill.className='table-explain-pill'; explainPill.tabIndex=0; explainPill.textContent='Τι βλέπω εδώ ⓘ';
+  HoverTip.bind(explainPill, ()=>buildTableExplainTip(table, title));
+  infoWrap.append(info, explainPill);
   const actions=document.createElement('div');actions.className='query-actions';
   let showAllBtn=null;
   if(total>initialLimit){
@@ -246,7 +398,7 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
     const xlsxBtn=document.createElement('button');xlsxBtn.type='button';xlsxBtn.className='quiet';xlsxBtn.textContent='Εξαγωγή Excel (.xlsx)';
     xlsxBtn.addEventListener('click',async()=>{
       xlsxBtn.disabled=true;
-      const exportSrc=viewMode!=='normal' && olapInstance ? olapInstance.getExportTable() : table;
+      const exportSrc=viewMode!=='normal' && olapInstance ? {...olapInstance.getExportTable(), useRawColumns:true} : table;
       const exportTitle=viewMode!=='normal' ? `${title || 'Αποτελέσματα'} (OLAP)` : title;
       try{ await downloadExcel(exportSrc,exportTitle); }
       catch(e){ notice(e.message,'error'); }
@@ -254,18 +406,18 @@ function createInteractiveTable(table, title, initialLimit, tableWrapClass) {
     });
     const csvBtn=document.createElement('button');csvBtn.type='button';csvBtn.className='quiet';csvBtn.textContent='CSV';
     csvBtn.addEventListener('click',()=>{
-      const exportSrc=viewMode!=='normal' && olapInstance ? olapInstance.getExportTable() : table;
+      const exportSrc=viewMode!=='normal' && olapInstance ? {...olapInstance.getExportTable(), useRawColumns:true} : table;
       downloadCsv(exportSrc);
     });
     actions.append(xlsxBtn,csvBtn);
   }
-  toolbar.append(info,actions);
-  let tableEl=buildTableElement(table.columns,table.types,total>initialLimit?table.rows.slice(0,initialLimit):table.rows);
-  tableEl.className=tableWrapClass;
+  toolbar.append(infoWrap,actions);
+  let tableEl=buildTableElement(table.columns,table.types,total>initialLimit?table.rows.slice(0,initialLimit):table.rows,table.columnMeta);
+  tableEl.className=tableWrapClass + ' erp-grid';
   if(showAllBtn){
     showAllBtn.addEventListener('click',()=>{
-      const full=buildTableElement(table.columns,table.types,table.rows);
-      full.className=tableWrapClass;
+      const full=buildTableElement(table.columns,table.types,table.rows,table.columnMeta);
+      full.className=tableWrapClass + ' erp-grid';
       tableEl.replaceWith(full);tableEl=full;
       shownAll=true;
       info.textContent=normalInfoText();
@@ -599,6 +751,10 @@ async function run(operation) {
   notice(operation ? 'Γίνεται ανάκτηση από τον connector και έλεγχος δεδομένων…' : (reqSource==='entersoft' ? 'Το AI εξετάζει το ερώτημα στο Entersoft ERP…' : 'Το AI σκέφτεται και εξετάζει το ερώτημα…'), 'loading');
   try {
     const data=await api('/api/ask',{question:operation ? '' : questionText,date,storeId,operation,history:historyToSend,source:reqSource});
+    if(data.kind==='query' && data.table){
+      data.table.columnMeta=data.columnMeta||null;
+      data.table.tableMeta={title:data.queryTitle,description:data.queryDescription,summary:data.summary,scope:data.scope,rows:data.table.rows.length};
+    }
     chatHistory.push({
       role:'assistant',text:data.summary||'',sql:data.sql||null,kind:data.kind||data.operation||null,
       rowCount:data.table?.rows?.length ?? data.rows?.length ?? null,
@@ -624,12 +780,16 @@ function appendSqlDetails(data) {
 }
 function downloadCsv(table) {
   const esc=v=>{const s=v===null||v===undefined?'':String(v);return /[",\r\n;]/.test(s)?'"'+s.replaceAll('"','""')+'"':s;};
-  const lines=[table.columns.map(esc).join(';'),...table.rows.map(r=>r.map(esc).join(';'))];
+  const cols=table.useRawColumns ? table.columns : getExportColumns(table);
+  const lines=[cols.map(esc).join(';'),...table.rows.map(r=>r.map(esc).join(';'))];
   const blob=new Blob(['\uFEFF'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'});
   const url=URL.createObjectURL(blob),link=document.createElement('a');
   link.href=url;link.download='query-results.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+let currentResultTip = null;
+HoverTip.bind($('result-title'), ()=>currentResultTip);
 function render(data) {
+  currentResultTip = null;
   $('results').hidden=false; $('summary').textContent=data.summary;
   let queryTable=$('query-results');
   if(queryTable) queryTable.remove();
@@ -639,6 +799,7 @@ function render(data) {
     $('source').textContent='Χωρίς εκτέλεση SQL';$('warnings').replaceChildren();$('provenance').textContent='Δώστε την πληροφορία στην επόμενη ερώτηση μαζί με το αρχικό αίτημα.';return;
   }
   if(data.kind==='query') {
+    currentResultTip = buildTableExplainTip(data.table, data.queryTitle);
     $('result-title').textContent=data.queryTitle; $('metrics').hidden=true;$('stock-table').hidden=true;
     $('source').textContent='ERP · Πραγματικό query';$('source').className='badge online';$('warnings').replaceChildren();(data.warnings||[]).forEach(w=>{const li=document.createElement('li');li.textContent=w;$('warnings').append(li);});
     $('provenance').textContent='Ανάκτηση: '+timestamp(data.table.retrievedAt)+' · Έκδοση query: '+data.table.revision+' · '+(data.aiSummary?'Σύνοψη AI με αποτελέσματα SQL':'Αποτελέσματα SQL');

@@ -21,7 +21,7 @@ builder.Services.AddSingleton<SqlRetoucher>();
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
-    o.AddFixedWindowLimiter("ask", options => { options.PermitLimit = 12; options.Window = TimeSpan.FromMinutes(1); options.QueueLimit = 0; });
+    o.AddFixedWindowLimiter("ask", options => { options.PermitLimit = 24; options.Window = TimeSpan.FromMinutes(1); options.QueueLimit = 0; });
     o.AddFixedWindowLimiter("write", options => { options.PermitLimit = 30; options.Window = TimeSpan.FromMinutes(1); options.QueueLimit = 0; });
 });
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 8 * 1024 * 1024);
@@ -111,7 +111,7 @@ app.MapGet("/api/queries", async (string? source, SourceRegistry sources, HttpCo
     var norm = DataSources.Normalize(source);
     var saved = await sources.Get(norm).Library.Read(context.RequestAborted);
     var builtIn = norm == DataSources.Entersoft
-        ? Array.Empty<object>()
+        ? EntersoftCatalog.All.Select(q => (object)new { q.Id, q.Entry.Title, Summary = q.Entry.Content, q.Entry.Sql, Documentation = KnowledgeLibrary.RenderEntry(q.Entry), Source = q.Entry.Source, Revision = EntersoftCatalog.Revision, execution = "preset" }).ToArray()
         : QueryCatalog.All.Select(q => (object)new { q.Id, q.Title, q.Summary, q.Sql, q.Documentation, q.Source, q.Revision, execution = "connector" }).ToArray();
     var queries = builtIn.Concat(saved.Entries.Where(e => e.Kind == "query").Select(e => new {
             Id = "user-" + e.Id.ToString("N"), e.Title, Summary = e.Content, e.Sql, Documentation = KnowledgeLibrary.RenderEntry(e),
@@ -201,6 +201,12 @@ app.MapPost("/api/ask", async (AskRequest request, JobBroker broker, IntentRoute
     var currentSchema = await ctx.Schema.Read(context.RequestAborted);
     var targetDb = currentSchema?.Data.Database ?? (isEntersoft ? "EntersoftDB" : SavedQueryPolicy.DatabaseName);
     var librarySnapshot=await ctx.Library.Read(context.RequestAborted);
+    if (isEntersoft)
+    {
+        var presetEntries = EntersoftCatalog.All.Select(x => x.Entry).Where(p => !librarySnapshot.Entries.Any(e => e.Id == p.Id)).ToArray();
+        if (presetEntries.Length > 0)
+            librarySnapshot = librarySnapshot with { Entries = librarySnapshot.Entries.Concat(presetEntries).ToArray() };
+    }
     var queries=librarySnapshot.Entries.Where(q=>q.Kind=="query" && q.Executable).Where(q=>{try { SavedQueryPolicy.Validate(q.Sql,targetDb);return true; } catch(ArgumentException) { return false; }}).ToArray();
     var parameters=request.Parameters ?? new Dictionary<string,string>();
     LibraryEntry? generatedEntry=null;
@@ -208,8 +214,11 @@ app.MapPost("/api/ask", async (AskRequest request, JobBroker broker, IntentRoute
     string[] queryWarnings=[];
     var generationRevision=librarySnapshot.Revision;
     var operation = request.Operation;
-    if (isEntersoft && operation is not null && !operation.StartsWith("user-", StringComparison.Ordinal))
+    var requestedPreset = EntersoftCatalog.TryGetPreset(operation);
+    if (isEntersoft && operation is not null && !operation.StartsWith("user-", StringComparison.Ordinal) && requestedPreset is null)
         return Results.BadRequest(new { error = "Οι έτοιμες λειτουργίες παραγωγής αφορούν μόνο το σύστημα παραγωγής." });
+    if (!isEntersoft && requestedPreset is not null)
+        return Results.BadRequest(new { error = "Οι προτεινόμενες ενέργειες Entersoft εκτελούνται μόνο από την καρτέλα Entersoft." });
     var routedBy = "Έτοιμη λειτουργία — χωρίς AI";
     if (operation is null)
     {
@@ -245,13 +254,15 @@ app.MapPost("/api/ask", async (AskRequest request, JobBroker broker, IntentRoute
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException or TaskCanceledException or IOException or InvalidDataException or KeyNotFoundException or ArgumentException)
         { return Results.Json(new { error = "Δεν ήταν δυνατή η τεκμηριωμένη απάντηση AI. Ελέγξτε τη ρύθμιση AI και το αρχείο γνώσης ή χρησιμοποιήστε μια έτοιμη λειτουργία." }, statusCode: 503); }
     }
-    var selected=generatedEntry ?? queries.FirstOrDefault(q=>"user-"+q.Id.ToString("N")==operation);
+    var presetEntry = isEntersoft ? EntersoftCatalog.TryGetPreset(operation) : null;
+    var selected=generatedEntry ?? presetEntry ?? queries.FirstOrDefault(q=>"user-"+q.Id.ToString("N")==operation);
     SavedQuery? savedQuery=null;
     if(selected is not null)
     {
         try { SavedQueryPolicy.ValidateValues(selected.Sql,parameters,targetDb); }
         catch(ArgumentException ex) { return Results.BadRequest(new {error=ex.Message}); }
-        savedQuery=new(generatedEntry is null ? operation! : "generated-"+generatedEntry.Id.ToString("N"),selected.Title,selected.Sql,generatedEntry is null ? librarySnapshot.Revision : generationRevision,parameters,generatedSchema,!isEntersoft);
+        var rev = generatedEntry is not null ? generationRevision : (presetEntry is not null ? EntersoftCatalog.Revision : librarySnapshot.Revision);
+        savedQuery=new(generatedEntry is null ? operation! : "generated-"+generatedEntry.Id.ToString("N"),selected.Title,selected.Sql,rev,parameters,generatedSchema,!isEntersoft);
     }
     if (selected is null && (!Operations.Valid(operation) || isEntersoft)) return Results.BadRequest(new { error = "Δεν βρέθηκε κατάλληλο ενεργό query ή λείπουν απαραίτητες τιμές. Δώστε τις παραμέτρους στην ερώτηση και ελέγξτε την περιγραφή του query." });
     (Job Job, Task<JobResult> Result) pending;
@@ -265,12 +276,19 @@ app.MapPost("/api/ask", async (AskRequest request, JobBroker broker, IntentRoute
         {
             var summary=$"Το query «{selected.Title}» επέστρεψε {result.Table.Rows.Count} εγγραφές.";
             var aiSummary=false;
+            var columnMeta=ColumnPresenter.BuildDefaults(selected, result.Table);
             if(router.Enabled && !string.IsNullOrWhiteSpace(request.Question))
             {
-                try { summary=await queryAnswer.Summarize(request.Question,selected,result.Table,context.RequestAborted,request.History);aiSummary=true; }
+                try
+                {
+                    var detailed=await queryAnswer.SummarizeDetailed(request.Question,selected,result.Table,context.RequestAborted,request.History);
+                    summary=detailed.Summary;
+                    columnMeta=detailed.Columns;
+                    aiSummary=true;
+                }
                 catch(Exception ex) when(ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or KeyNotFoundException) { summary+=" Η σύνοψη AI δεν ήταν διαθέσιμη· εμφανίζονται τα αποτελέσματα SQL."; }
             }
-            return Results.Ok(new {kind="query",summary,source=isEntersoft ? "Entersoft · SQL / ERP" : "SQL / ERP",erpSource=sourceName,requestId=pending.Job.Id,queryTitle=selected.Title,table=result.Table,aiSummary,generated=generatedEntry is not null,sql=selected.Sql,parameters,scope=request.Date.ToString("yyyy-MM-dd"),storeId=request.StoreId,warnings=queryWarnings});
+            return Results.Ok(new {kind="query",summary,source=isEntersoft ? "Entersoft · SQL / ERP" : "SQL / ERP",erpSource=sourceName,requestId=pending.Job.Id,queryTitle=selected.Title,queryDescription=selected.Content,table=result.Table,columnMeta,aiSummary,generated=generatedEntry is not null,sql=selected.Sql,parameters,scope=request.Date.ToString("yyyy-MM-dd"),storeId=request.StoreId,warnings=queryWarnings});
         }
         return Results.Ok(Coverage.Calculate(pending.Job.Id, operation!, result.Data!, routedBy));
     }
