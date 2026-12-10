@@ -15,23 +15,26 @@ public sealed class JobBroker
     private readonly object gate = new();
     private readonly Dictionary<Guid, Entry> entries = [];
     public DateTimeOffset? LastPoll { get; private set; }
-    public (Job Job, Task<JobResult> Result) Add(string operation, QueryScope scope, SavedQuery? query = null)
+    public DateTimeOffset? LastEntersoftPoll { get; private set; }
+    public (Job Job, Task<JobResult> Result) Add(string operation, QueryScope scope, SavedQuery? query = null, string source = DataSources.Production)
     {
         lock (gate)
         {
             Prune();
             if (entries.Count >= 30) throw new InvalidOperationException("Queue full.");
-            var job = new Job(Guid.NewGuid(), operation, scope, DateTimeOffset.UtcNow.AddSeconds(50), Guid.NewGuid(), query);
+            var job = new Job(Guid.NewGuid(), operation, scope, DateTimeOffset.UtcNow.AddSeconds(50), Guid.NewGuid(), query, DataSources.Normalize(source));
             var entry = new Entry(job);
             entries.Add(job.Id, entry);
             return (job, entry.Completion.Task);
         }
     }
-    public Job? Claim()
+    public Job? Claim(bool entersoftEnabled = false)
     {
         lock (gate)
         {
-            LastPoll = DateTimeOffset.UtcNow;
+            var now = DateTimeOffset.UtcNow;
+            LastPoll = now;
+            if (entersoftEnabled) LastEntersoftPoll = now;
             Prune();
             var entry = entries.Values.FirstOrDefault(e => !e.Claimed);
             if (entry is null) return null;

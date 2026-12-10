@@ -21,13 +21,13 @@ try {
         Security__UserKey=$settings.UserKey; Security__ConnectorKey=$settings.ConnectorKey
         AI__ApiKey=$settings.AiApiKey; AI__Model=$settings.AiModel
         Knowledge__Directory=(Join-Path $local 'knowledge')
-        Sql__ConnectionString=$null; Sql__CompanyId=$null; Sql__FiscalYearId=$null
+        Sql__ConnectionString=$null; EntersoftSql__ConnectionString=$null; Sql__CompanyId=$null; Sql__FiscalYearId=$null
         Connector__Key=$null; Connector__Mode=$null
     }
     $connectorProcess = Start-LocalComponent 'Connector' @{
         Connector__ServerUrl=$url; Connector__Key=$settings.ConnectorKey; Connector__Mode='Sql'
         Connector__StoreIds='1,4,6,7,8'; Connector__AllowLocalHttp='true'
-        Sql__ConnectionString=$null; Sql__CompanyId=$null; Sql__FiscalYearId=$null
+        Sql__ConnectionString=$null; EntersoftSql__ConnectionString=$null; Sql__CompanyId=$null; Sql__FiscalYearId=$null
         AI__ApiKey=$null; AI__Model=$null; Security__UserKey=$null; Security__ConnectorKey=$null
     }
     $ready = $false

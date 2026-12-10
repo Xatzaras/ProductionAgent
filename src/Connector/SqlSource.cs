@@ -15,15 +15,26 @@ public static class SqlSource
 {
     public static async Task<QueryTable> ReadQuery(IConfiguration config, Job job, CancellationToken ct)
     {
-        ValidateConfiguration(config);
+        var isEntersoft = DataSources.Normalize(job.Source) == DataSources.Entersoft;
+        var connKey = isEntersoft ? "EntersoftSql:ConnectionString" : "Sql:ConnectionString";
+        if (isEntersoft)
+        {
+            if (string.IsNullOrWhiteSpace(config[connKey]))
+                throw new ArgumentException("Δεν έχουν ρυθμιστεί τα στοιχεία σύνδεσης για το Entersoft ERP.");
+        }
+        else
+        {
+            ValidateConfiguration(config);
+        }
         var query=job.Query ?? throw new ArgumentException("Missing query.");
-        var connectedDatabase = new SqlConnectionStringBuilder(config["Sql:ConnectionString"]).InitialCatalog;
+        var connString = config[connKey]!;
+        var connectedDatabase = new SqlConnectionStringBuilder(connString).InitialCatalog;
         SavedQueryPolicy.ValidateValues(query.Sql,query.Parameters,connectedDatabase);
-        if(query.GeneratedSchema is not null) GeneratedQueryPolicy.Prepare(query.Sql,query.GeneratedSchema,query.Parameters,connectedDatabase,requireCompanyScope:true);
+        if(query.GeneratedSchema is not null) GeneratedQueryPolicy.Prepare(query.Sql,query.GeneratedSchema,query.Parameters,connectedDatabase,requireCompanyScope:!isEntersoft && query.RequireCompanyScope);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
         ct=deadline.Token;
-        var settings=new SqlConnectionStringBuilder(config["Sql:ConnectionString"]) { ApplicationName="ProductionAgentSavedQuery", ConnectTimeout=8, ApplicationIntent=ApplicationIntent.ReadOnly };
+        var settings=new SqlConnectionStringBuilder(connString) { ApplicationName="ProductionAgentSavedQuery", ConnectTimeout=8, ApplicationIntent=ApplicationIntent.ReadOnly };
         await using var connection=new SqlConnection(settings.ConnectionString);
         await connection.OpenAsync(ct);
         await using var command=connection.CreateCommand();

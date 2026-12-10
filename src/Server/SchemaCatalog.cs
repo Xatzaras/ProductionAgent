@@ -1,14 +1,28 @@
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using ProductionAgent;
 namespace ProductionAgent.Server;
 
-public sealed class SchemaCatalog(IWebHostEnvironment environment,IConfiguration config)
+public sealed class SchemaCatalog
 {
-    private readonly string directory=Path.Combine(Path.GetFullPath(config["Knowledge:Directory"] ?? Path.Combine(environment.ContentRootPath,"App_Data","knowledge")),"schema");
+    private readonly string directory;
+    private readonly string source;
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim gate=new(1,1);
     private SchemaSnapshot? cached;
+
+    [ActivatorUtilitiesConstructor]
+    public SchemaCatalog(IWebHostEnvironment environment,IConfiguration config)
+        : this(environment,config,DataSources.Production) {}
+
+    public SchemaCatalog(IWebHostEnvironment environment,IConfiguration config,string source)
+    {
+        this.source=DataSources.Normalize(source);
+        var baseDir=Path.GetFullPath(config["Knowledge:Directory"] ?? Path.Combine(environment.ContentRootPath,"App_Data","knowledge"));
+        directory=this.source==DataSources.Entersoft ? Path.Combine(baseDir,"entersoft","schema") : Path.Combine(baseDir,"schema");
+    }
+
     public string RequestToken {get;private set;}=Guid.NewGuid().ToString("N");
     public string? LastError {get;private set;}
     public void RequestSync(){RequestToken=Guid.NewGuid().ToString("N");LastError=null;}
@@ -26,18 +40,21 @@ public sealed class SchemaCatalog(IWebHostEnvironment environment,IConfiguration
         var revision=JsonSerializer.Deserialize<string>(await File.ReadAllTextAsync(pointer,ct),Json);
         if(!Guid.TryParseExact(revision,"N",out _))throw new InvalidDataException("Invalid schema pointer.");
         var data=JsonSerializer.Deserialize<DatabaseSchema>(await File.ReadAllTextAsync(Path.Combine(directory,"versions",revision!,"schema.json"),ct),Json) ?? throw new InvalidDataException();
-        Validate(data);return cached=new(revision!,data);
+        Validate(data,source);return cached=new(revision!,data);
     }
-    public static void Validate(DatabaseSchema data)
+    public static void Validate(DatabaseSchema data,string source=DataSources.Production)
     {
-        if(!data.Database.Equals(SavedQueryPolicy.DatabaseName,StringComparison.OrdinalIgnoreCase) || !data.FullVisibility || data.Objects.Length==0 ||
+        var dbOk=DataSources.Normalize(source)==DataSources.Entersoft
+            ? !string.IsNullOrWhiteSpace(data.Database)
+            : data.Database.Equals(SavedQueryPolicy.DatabaseName,StringComparison.OrdinalIgnoreCase);
+        if(!dbOk || !data.FullVisibility || data.Objects.Length==0 ||
             data.CapturedAt>DateTimeOffset.UtcNow.AddMinutes(5) || data.Objects.Any(o=>string.IsNullOrWhiteSpace(o.Schema)||string.IsNullOrWhiteSpace(o.Name)||o.Kind is not("TABLE" or "VIEW")||o.Columns.Length==0||o.Columns.Any(c=>string.IsNullOrWhiteSpace(c.Name))))
             throw new ArgumentException("Μη πλήρης ή μη έγκυρη απογραφή σχήματος.");
         if(data.Objects.Select(o=>o.Schema+"."+o.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=data.Objects.Length)throw new ArgumentException("Duplicate objects.");
     }
     public async Task<SchemaSnapshot> Save(DatabaseSchema data,CancellationToken ct=default)
     {
-        Validate(data);await gate.WaitAsync(ct);
+        Validate(data,source);await gate.WaitAsync(ct);
         try
         {
             var old=await ReadUnlocked(ct);if(old is not null && old.Data.CapturedAt>data.CapturedAt)return old;

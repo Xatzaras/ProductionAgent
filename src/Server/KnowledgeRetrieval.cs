@@ -19,7 +19,7 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
         .Select(m=>m.Value).Where(t=>t.Length>=3 && !new[]{"μου","ειναι","και","για","που","τον","την","της","του","φερε","θελω"}.Contains(t)).Distinct().ToArray();
     private static int Score(string text,string[] terms){var normalized=Normalize(text);return terms.Sum(t=>normalized.Contains(t,StringComparison.Ordinal)?1:0);}
 
-    public async Task<RetrievedKnowledge> Select(string question,KnowledgeSnapshot core,LibrarySnapshot library,SchemaSnapshot? schema,CancellationToken ct,bool expand=true,ChatTurn[]? history=null)
+    public async Task<RetrievedKnowledge> Select(string question,KnowledgeSnapshot core,LibrarySnapshot library,SchemaSnapshot? schema,CancellationToken ct,bool expand=true,ChatTurn[]? history=null,bool includeQueryCatalog=true)
     {
         var recentHistory=history is {Length:>0} ? string.Join(" ",history.TakeLast(4).Select(h=>h.Text+" "+(h.Sql??""))) : "";
         var searchInput=string.IsNullOrWhiteSpace(recentHistory) ? question : question+" "+recentHistory;
@@ -37,11 +37,13 @@ public sealed class KnowledgeRetrieval(IConfiguration config,IHttpClientFactory 
         foreach(var chunk in Regex.Split(core.Markdown,@"(?m)(?=^## )").OrderByDescending(c=>Score(c,terms)))
             if(coreText.Length+chunk.Length<=16000)coreText.AppendLine(chunk);
         text.Append(coreText);
-        var matchingCatalog=QueryCatalog.All
-            .Where(q=>q.Id!="schema" || terms.Any(t=>t is "σχημα" or "schema" or "πινακες" or "views"))
-            .Select(q=>new {Query=q,Score=Score(q.Title+" "+q.Documentation,terms)})
-            .OrderByDescending(x=>x.Score)
-            .ToArray();
+        var matchingCatalog=includeQueryCatalog
+            ? QueryCatalog.All
+                .Where(q=>q.Id!="schema" || terms.Any(t=>t is "σχημα" or "schema" or "πινακες" or "views"))
+                .Select(q=>new {Query=q,Score=Score(q.Title+" "+q.Documentation,terms)})
+                .OrderByDescending(x=>x.Score)
+                .ToArray()
+            : [];
         var topCatalogSql=string.Join("\n",matchingCatalog.Where(x=>x.Score>0).Take(2).Select(x=>x.Query.Sql));
         var references=string.Join("\n",selected.Select(e=>e.Title+"\n"+e.Content+"\n"+e.Sql+"\n"+e.Parameters+"\n"+e.Results))+"\n"+coreText+"\n"+topCatalogSql+"\n"+recentHistory;
         var referencedIds=Regex.Matches(references,@"[A-Za-z_][A-Za-z0-9_]{2,}").Select(m=>m.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);

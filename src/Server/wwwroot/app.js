@@ -3,14 +3,26 @@ const $ = id => document.getElementById(id);
 let token = '', busy = false, aiEnabled = false, pollTimer;
 let libraryBusy=false, libraryReady=false, libraryRevision='empty', draftId=crypto.randomUUID();
 let stores = [];
-let chatHistory = [];
-let activeView = 'production';
+let activeView = 'production', activeSource = 'production', trainingSource = 'production';
+let lastStatus = null;
+const chatSessions = {
+  production: { history: [], nodes: [] },
+  entersoft: { history: [], nodes: [] }
+};
+let chatHistory = chatSessions.production.history;
+const sourceSuffix = src => src === 'entersoft' ? '?source=entersoft' : '';
 const views = {
   production: {
     header: 'ΛΕΙΤΟΥΡΓΙΚΗ ΕΙΚΟΝΑ / ΠΑΡΑΓΩΓΗ',
     eyebrow: 'PRODUCTION INTELLIGENCE',
     title: 'Η εικόνα πριν την απόφαση.',
     subtitle: 'Ελέγξτε το απόθεμα. Εντοπίστε τις ελλείψεις. Δείτε τι χρειάζεται προσοχή.'
+  },
+  entersoft: {
+    header: 'ENTERSOFT ERP / ΕΡΩΤΗΜΑΤΑ ΒΑΣΗΣ',
+    eyebrow: 'ENTERSOFT ERP INTELLIGENCE',
+    title: 'Βοηθός Entersoft ERP.',
+    subtitle: 'Ρωτήστε ελεύθερα για δεδομένα, πελάτες, παραστατικά, είδη και πίνακες της βάσης Entersoft.'
   },
   training: {
     header: 'ΕΚΠΑΙΔΕΥΣΗ LLM / ΓΝΩΣΗ & ΣΧΗΜΑ',
@@ -19,8 +31,44 @@ const views = {
     subtitle: 'Διαχειριστείτε την εταιρική γνώση, τα αποθηκευμένα queries και το συγχρονισμένο σχήμα της βάσης.'
   }
 };
+function syncSourceBar() {
+  const isEnt = activeSource === 'entersoft';
+  $('store-field').hidden = isEnt;
+  $('quick-actions').hidden = isEnt;
+  $('assistant-title').textContent = isEnt ? 'Βοηθός Entersoft ERP' : 'Βοηθός παραγωγής';
+  $('question').placeholder = isEnt
+    ? 'Ρωτήστε για το Entersoft ERP (πελάτες, παραστατικά, είδη, κινήσεις)… (Enter για αποστολή, Shift+Enter για νέα γραμμή)'
+    : 'Ρωτήστε για την παραγωγή, τις συνταγές, τα είδη ή το απόθεμα… (Enter για αποστολή, Shift+Enter για νέα γραμμή)';
+  if (!isEnt) {
+    $('scope-note').textContent = 'Η ημερομηνία αφορά τη ζήτηση στο demo και τα παραστατικά στη λειτουργία SQL. Το απόθεμα SQL είναι το τρέχον υπόλοιπο της ρυθμισμένης χρήσης.';
+  } else if (lastStatus?.entersoftConnected) {
+    $('scope-note').textContent = lastStatus.entersoftDatabase
+      ? `Ενεργός SQL connector για Entersoft · Βάση: ${lastStatus.entersoftDatabase}`
+      : 'Ενεργός SQL connector για Entersoft · Αναμονή συγχρονισμού σχήματος.';
+  } else {
+    $('scope-note').textContent = 'Δεν έχει ρυθμιστεί ακόμη σύνδεση Entersoft DB. Συμπληρώστε τη από το «ProductionAgent Server» (Επιφάνεια Εργασίας) → «Ρυθμίσεις Entersoft DB».';
+  }
+}
+function switchChatSource(nextSource) {
+  if (nextSource === activeSource) return;
+  const log = $('chat-log');
+  chatSessions[activeSource].history = chatHistory;
+  chatSessions[activeSource].nodes = [...log.childNodes];
+  activeSource = nextSource;
+  chatHistory = chatSessions[nextSource].history;
+  log.replaceChildren(...chatSessions[nextSource].nodes);
+  log.hidden = log.childNodes.length === 0;
+  $('clear-chat').hidden = log.hidden;
+  $('results').hidden = true;
+  $('empty').hidden = !log.hidden;
+  notice('');
+}
 function setView(name) {
   if (!views[name]) return;
+  if (name === 'production' || name === 'entersoft') {
+    if (busy && name !== activeSource) return;
+    switchChatSource(name);
+  }
   activeView = name;
   document.querySelectorAll('[data-view]').forEach(btn => {
     const isCurrent = btn.dataset.view === name;
@@ -28,8 +76,9 @@ function setView(name) {
     if (isCurrent) btn.setAttribute('aria-current', 'page');
     else btn.removeAttribute('aria-current');
   });
-  $('view-production').hidden = name !== 'production';
+  $('view-production').hidden = name === 'training';
   $('view-training').hidden = name !== 'training';
+  syncSourceBar();
   const meta = views[name];
   $('header-label').textContent = meta.header;
   $('page-eyebrow').textContent = meta.eyebrow;
@@ -79,11 +128,12 @@ function setLibraryBusy(value) {
   $('retry-library').disabled=value;$('reset-entry').disabled=value;$('logout').disabled=busy || value;
 }
 async function status(initial = false) {
-  const data = await api('/api/status'); aiEnabled = data.aiEnabled;
+  const data = await api('/api/status'); aiEnabled = data.aiEnabled; lastStatus = data;
   $('connection').textContent = data.connected ? 'Connector συνδεδεμένος' : 'Αναμονή connector';
   $('connection').className = 'badge'+(data.connected ? ' online' : '');
   $('ai-status').textContent = aiEnabled ? 'AI ενεργό · Αριθμητικοί έλεγχοι από C#' : 'AI μη ρυθμισμένο · Χρησιμοποιήστε τους έτοιμους ελέγχους';
   renderAiUsage(data.aiUsage);
+  syncSourceBar();
   $('ask').disabled = busy || !aiEnabled;
   $('question').disabled = !aiEnabled;
   stores = data.stores;
@@ -99,7 +149,7 @@ $('login-form').addEventListener('submit',async e=>{
     clearInterval(pollTimer); pollTimer=setInterval(()=>status().catch(()=>{ $('connection').textContent='Σύνδεση μη διαθέσιμη'; $('connection').className='badge'; }),8000);
   } catch(e) { token=''; notice(e.message); }
 });
-$('logout').addEventListener('click',()=>{ token=''; clearInterval(pollTimer); setView('production'); $('workspace').hidden=true; $('login').hidden=false; $('results').hidden=true; $('empty').hidden=false; $('rows').replaceChildren(); $('summary').textContent=''; $('warnings').replaceChildren(); $('metrics').replaceChildren(); $('provenance').textContent=''; $('question').value=''; $('knowledge-rows').replaceChildren(); $('knowledge-text').textContent=''; $('connection').textContent='Χωρίς σύνδεση'; $('connection').className='badge'; renderAiUsage(null); $('usage-detail').textContent='Σύνδεση για προβολή κατανάλωσης'; clearChatHistory(); notice(''); });
+$('logout').addEventListener('click',()=>{ token=''; clearInterval(pollTimer); chatSessions.production={history:[],nodes:[]}; chatSessions.entersoft={history:[],nodes:[]}; activeSource='production'; setView('production'); $('workspace').hidden=true; $('login').hidden=false; $('results').hidden=true; $('empty').hidden=false; $('rows').replaceChildren(); $('summary').textContent=''; $('warnings').replaceChildren(); $('metrics').replaceChildren(); $('provenance').textContent=''; $('question').value=''; $('knowledge-rows').replaceChildren(); $('knowledge-text').textContent=''; $('connection').textContent='Χωρίς σύνδεση'; $('connection').className='badge'; renderAiUsage(null); $('usage-detail').textContent='Σύνδεση για προβολή κατανάλωσης'; clearChatHistory(); notice(''); });
 $('ask-form').addEventListener('submit',e=>{ e.preventDefault(); run(null); });
 $('question').addEventListener('keydown',e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); if(!busy && aiEnabled && $('question').value.trim()) run(null); } });
 $('clear-chat').addEventListener('click',()=>{ clearChatHistory(); $('results').hidden=true; $('empty').hidden=false; notice(''); });
@@ -107,7 +157,8 @@ document.querySelectorAll('[data-operation]').forEach(button=>button.addEventLis
 ['date','store'].forEach(id=>$(id).addEventListener('change',()=>{ $('results').hidden=true; $('empty').hidden=false; notice(''); }));
 const quickLabels={coverage:'Επάρκεια αποθέματος',shortages:'Είδη με έλλειψη',stock:'Υπόλοιπα ειδών'};
 function clearChatHistory() {
-  chatHistory=[]; $('chat-log').replaceChildren(); $('chat-log').hidden=true; $('clear-chat').hidden=true;
+  chatHistory=[]; chatSessions[activeSource].history=chatHistory; chatSessions[activeSource].nodes=[];
+  $('chat-log').replaceChildren(); $('chat-log').hidden=true; $('clear-chat').hidden=true;
 }
 function scrollChat() {
   const log=$('chat-log'); log.hidden=false; $('clear-chat').hidden=false; log.scrollTop=log.scrollHeight;
@@ -229,6 +280,8 @@ function makeSaveField(labelText, control) {
 }
 function buildChatSavePanel(suggestion, contextData, onSaved, onCancel) {
   let entryId=crypto.randomUUID();
+  const targetSource=contextData?.source||'production';
+  const suffix=sourceSuffix(targetSource);
   const panel=document.createElement('div'); panel.className='chat-save-panel';
   const head=document.createElement('div'); head.className='chat-save-panel-head';
   const badge=document.createElement('span'); badge.className='badge online';
@@ -289,15 +342,15 @@ function buildChatSavePanel(suggestion, contextData, onSaved, onCancel) {
     }
     confirmBtn.disabled=true; cancelBtn.disabled=true; confirmBtn.textContent='Αποθήκευση…';
     try{
-      const latest=await api('/api/library');
-      const snapshot=await api('/api/library', {
+      const latest=await api('/api/library'+suffix);
+      const snapshot=await api('/api/library'+suffix, {
         id:entryId, kind:kindSel.value, title:titleInput.value.trim(), content:contentInput.value.trim(),
         sql:kindSel.value==='query' ? (suggestion.sql||'') : '',
         parameters:paramsInput.value.trim(), results:resultsInput.value.trim(),
         limitations:limitsInput.value.trim(), source:sourceInput.value.trim(),
         expectedRevision:latest.revision
       });
-      renderLibrary(snapshot);
+      if(targetSource===trainingSource) renderLibrary(snapshot);
       Promise.allSettled([loadKnowledge(), loadQueryCatalog()]);
       panel.remove();
       onSaved(kindSel.value);
@@ -330,7 +383,7 @@ function attachChatSaveAction(msg, data, turnContext) {
     saveBtn.disabled=true; saveBtn.textContent='Σύνταξη συμπεράσματος…'; statusEl.hidden=true;
     if(window.NeuralFX) window.NeuralFX.setThinking(true);
     try{
-      const suggestion=await api('/api/library/suggest', {
+      const suggestion=await api('/api/library/suggest'+sourceSuffix(turnContext?.source), {
         question:turnContext?.question||'',
         summary:data.summary||'',
         sql:data.sql||null,
@@ -535,21 +588,22 @@ async function run(operation) {
   if(!operation && !questionText) {notice('Γράψτε ένα ερώτημα.');return;}
   const promptText=operation ? (quickLabels[operation] || operation) : questionText;
   const date=$('date').value, storeId=Number($('store').value);
+  const reqSource=activeSource;
   const historyToSend=chatHistory.slice(-10);
   appendUserMessage(promptText,date,storeId);
   chatHistory.push({role:'user',text:promptText});
   if(!operation) $('question').value='';
   setBusy(true, !operation); $('results').hidden=true; $('empty').hidden=true;
-  notice(operation ? 'Γίνεται ανάκτηση από τον connector και έλεγχος δεδομένων…' : 'Το AI σκέφτεται και εξετάζει το ερώτημα…', 'loading');
+  notice(operation ? 'Γίνεται ανάκτηση από τον connector και έλεγχος δεδομένων…' : (reqSource==='entersoft' ? 'Το AI εξετάζει το ερώτημα στο Entersoft ERP…' : 'Το AI σκέφτεται και εξετάζει το ερώτημα…'), 'loading');
   try {
-    const data=await api('/api/ask',{question:operation ? '' : questionText,date,storeId,operation,history:historyToSend});
+    const data=await api('/api/ask',{question:operation ? '' : questionText,date,storeId,operation,history:historyToSend,source:reqSource});
     chatHistory.push({
       role:'assistant',text:data.summary||'',sql:data.sql||null,kind:data.kind||data.operation||null,
       rowCount:data.table?.rows?.length ?? data.rows?.length ?? null,
       columns:data.table?.columns ?? null,
       sampleRows:data.table?.rows?.slice(0,8).map(r=>r.join(' | ')) ?? null
     });
-    appendAssistantMessage(data, {question:promptText, history:historyToSend});
+    appendAssistantMessage(data, {question:promptText, history:historyToSend, source:reqSource});
     render(data); notice('');
   } catch(e) {
     chatHistory.push({role:'assistant',text:e.message,sql:e.sql||null,kind:'error'});
@@ -628,19 +682,36 @@ function render(data) {
   $('warnings').replaceChildren();data.warnings.forEach(w=>{const li=document.createElement('li');li.textContent=w;$('warnings').append(li);});
 }
 
+document.querySelectorAll('[data-training-source]').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    const next=btn.dataset.trainingSource;
+    if(!next || next===trainingSource) return;
+    trainingSource=next;
+    document.querySelectorAll('[data-training-source]').forEach(b=>b.classList.toggle('active-source',b.dataset.trainingSource===trainingSource));
+    libraryReady=false; libraryRevision='empty'; $('library-notice').textContent=''; $('schema-notice').textContent='';
+    loadKnowledge().catch(e=>{ $('knowledge-status').textContent=e.message; });
+    loadQueryCatalog().catch(e=>{ $('queries-status').textContent=e.message; });
+    loadLibrary().catch(showLibraryError);
+    loadSchema().catch(e=>{ $('schema-status').textContent=e.message; });
+  });
+});
+
 async function loadKnowledge() {
-  const activeToken=token;
+  const activeToken=token, src=trainingSource;
   $('knowledge-status').textContent='Φόρτωση καταγεγραμμένων στοιχείων…';
-  const data=await api('/api/knowledge');
-  if(token !== activeToken || !token) return;
+  const data=await api('/api/knowledge'+sourceSuffix(src));
+  if(token !== activeToken || !token || src!==trainingSource) return;
+  const isEnt=src==='entersoft';
+  $('knowledge-doc-table').hidden=isEnt;
+  $('knowledge-footnote').hidden=isEnt;
   $('knowledge-rows').replaceChildren();
-  data.documents.forEach(row=>{
+  (data.documents||[]).forEach(row=>{
     const tr=document.createElement('tr');
     [row.code,row.abbreviation,row.description,`${row.storeId} · ${row.storeName}`].forEach(value=>{const td=document.createElement('td');td.textContent=value;tr.append(td);});
     $('knowledge-rows').append(tr);
   });
   $('knowledge-text').textContent=data.markdown;
-  $('knowledge-status').textContent=`${data.documents.length} κωδικοί · Πηγή: ${data.source} · Έκδοση: ${data.revision}`;
+  $('knowledge-status').textContent=isEnt ? `Entersoft ERP · Πηγή: ${data.source} · Έκδοση: ${data.revision}` : `${data.documents.length} κωδικοί · Πηγή: ${data.source} · Έκδοση: ${data.revision}`;
 }
 $('refresh-knowledge').addEventListener('click',async()=>{
   $('refresh-knowledge').disabled=true;
@@ -649,9 +720,9 @@ $('refresh-knowledge').addEventListener('click',async()=>{
 });
 
 async function loadQueryCatalog() {
-  const activeToken=token;
-  const data=await api('/api/queries');
-  if(token !== activeToken || !token) return;
+  const activeToken=token, src=trainingSource;
+  const data=await api('/api/queries'+sourceSuffix(src));
+  if(token !== activeToken || !token || src!==trainingSource) return;
   $('queries-status').textContent=data.note;
   $('query-list').replaceChildren();
   data.queries.forEach(query=>{
@@ -699,8 +770,8 @@ function renderLibrary(snapshot) {
   document.querySelectorAll('[data-library-action]').forEach(x=>x.disabled=libraryBusy);
 }
 async function loadLibrary() {
-  const activeToken=token, data=await api('/api/library');
-  if(activeToken!==token || !token)return;
+  const activeToken=token, src=trainingSource, data=await api('/api/library'+sourceSuffix(src));
+  if(activeToken!==token || !token || src!==trainingSource)return;
   renderLibrary(data);
 }
 function showLibraryError(error) {
@@ -718,7 +789,7 @@ async function refreshLibrary(){
 $('preview-entry').addEventListener('click',async()=>{
   if(libraryBusy || !$('library-form').reportValidity())return;
   setLibraryBusy(true);
-  try {const data=await api('/api/library/preview',getDraft());$('entry-preview').textContent=data.markdown;$('entry-preview-panel').hidden=false;$('entry-preview-panel').open=true;}
+  try {const data=await api('/api/library/preview'+sourceSuffix(trainingSource),getDraft());$('entry-preview').textContent=data.markdown;$('entry-preview-panel').hidden=false;$('entry-preview-panel').open=true;}
   catch(e){$('library-notice').textContent=e.message;}
   finally{setLibraryBusy(false);}
 });
@@ -730,7 +801,7 @@ $('library-form').addEventListener('submit',async e=>{
   try {
     if(!libraryReady) await loadLibrary();
     const draft=getDraft();
-    const snapshot=await api('/api/library',draft);renderLibrary(snapshot);$('library-form').reset();
+    const snapshot=await api('/api/library'+sourceSuffix(trainingSource),draft);renderLibrary(snapshot);$('library-form').reset();
     $('library-notice').textContent='Αποθηκεύτηκε σε Markdown. Η νέα γνώση είναι διαθέσιμη στην επόμενη ερώτηση του AI.';
     const refresh=await Promise.allSettled([loadKnowledge(),loadQueryCatalog()]);
     if(refresh.some(x=>x.status==='rejected')) $('library-notice').textContent+=' Δεν ανανεώθηκαν όλες οι προβολές· ανανεώστε τη σελίδα.';
@@ -742,9 +813,9 @@ $('library-form').addEventListener('submit',async e=>{
 $('download-knowledge').addEventListener('click',async()=>{
   if(libraryBusy)return;setLibraryBusy(true);
   try {
-    const response=await fetch('/api/library/markdown',{headers:{Authorization:'Bearer '+token}});
+    const response=await fetch('/api/library/markdown'+sourceSuffix(trainingSource),{headers:{Authorization:'Bearer '+token}});
     if(!response.ok)throw new Error('Δεν ήταν δυνατή η λήψη της γνώσης.');
-    const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download='ai-knowledge.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download=trainingSource==='entersoft'?'entersoft-ai-knowledge.md':'ai-knowledge.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   } catch(e){$('library-notice').textContent=e.message;}
   finally{setLibraryBusy(false);}
 });
@@ -755,20 +826,20 @@ $('logout').addEventListener('click',()=>{
 
 
 async function loadSchema(){
- const activeToken=token,data=await api('/api/schema');if(!token || token!==activeToken)return;
- $('schema-status').textContent=data.available ? data.database+' · '+data.tables+' πίνακες · '+data.views+' views · '+data.columns+' στήλες · '+data.relations+' πεδία σχέσεων · Ανάκτηση: '+timestamp(data.capturedAt) : 'Δεν υπάρχει ακόμη απογραφή. Χρειάζεται ο ενημερωμένος SQL connector.';
+ const activeToken=token, src=trainingSource, data=await api('/api/schema'+sourceSuffix(src));if(!token || token!==activeToken || src!==trainingSource)return;
+ $('schema-status').textContent=data.available ? data.database+' · '+data.tables+' πίνακες · '+data.views+' views · '+data.columns+' στήλες · '+data.relations+' πεδία σχέσεων · Ανάκτηση: '+timestamp(data.capturedAt) : (src==='entersoft' ? 'Δεν υπάρχει ακόμη απογραφή Entersoft. Ρυθμίστε τη σύνδεση Entersoft DB στο ProductionAgent Server.' : 'Δεν υπάρχει ακόμη απογραφή. Χρειάζεται ο ενημερωμένος SQL connector.');
  $('download-schema').disabled=!data.available;
  if(data.error)$('schema-notice').textContent=data.error;
  else if(data.available)$('schema-notice').textContent=(data.warnings||[]).join(' ');
 }
 $('refresh-schema').addEventListener('click',async()=>{
  $('refresh-schema').disabled=true;
- try {const response=await api('/api/schema/refresh',{});$('schema-notice').textContent=response.message;}
+ try {const response=await api('/api/schema/refresh'+sourceSuffix(trainingSource),{});$('schema-notice').textContent=response.message;}
  catch(e){$('schema-notice').textContent=e.message;}finally{$('refresh-schema').disabled=false;}
 });
 $('download-schema').addEventListener('click',async()=>{
- try {const response=await fetch('/api/schema/markdown',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(60000)});
+ try {const response=await fetch('/api/schema/markdown'+sourceSuffix(trainingSource),{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(60000)});
  if(!response.ok)throw new Error('Δεν ήταν δυνατή η λήψη του σχήματος.');
- const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download='database-schema.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download=trainingSource==='entersoft'?'entersoft-schema.md':'database-schema.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
  }catch(e){$('schema-notice').textContent=e.message;}
 });

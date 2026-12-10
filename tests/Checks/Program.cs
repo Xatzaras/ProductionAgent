@@ -402,4 +402,23 @@ Check("GeneratedQueryPolicy accepts multi-unit conditional SUM(CASE WHEN ...) pi
     var prepared=GeneratedQueryPolicy.Prepare(sql,known,new(){["@UnitKil"]="ΚΙΛ",["@UnitTem"]="ΤΕΜ"},requireCompanyScope:true);
     Assert(prepared.Contains("QtyKil") && prepared.Contains("QtyTem") && prepared.Contains("GROUP BY"));
 });
+Check("Entersoft source isolates schema catalog and routes queries without BZCOMPID scope",()=>{
+    var entSchemaCat=new SchemaCatalog(testEnvironment,libraryConfig,DataSources.Entersoft);
+    var esDb=new DatabaseSchema("ES00Kasidis",DateTimeOffset.UtcNow,true,[
+        new SchemaObject("dbo","ESFIItem","TABLE","", [new("GID","uniqueidentifier",false,1,""),new("Code","nvarchar(50)",false,0,""),new("Description","nvarchar(120)",true,0,"")],null)
+    ],[],[]);
+    var saved=entSchemaCat.Save(esDb).GetAwaiter().GetResult();
+    Assert(saved.Data.Database=="ES00Kasidis");
+    var reloaded=new SchemaCatalog(testEnvironment,libraryConfig,DataSources.Entersoft).Read().GetAwaiter().GetResult();
+    Assert(reloaded is not null && reloaded.Data.Database=="ES00Kasidis");
+
+    var core=new KnowledgeSnapshot("entersoft-core","rev","# Entersoft ERP",[],[ ]);
+    var router=new IntentRouter(aiConfig,new FakeAiClients(async req=>{
+        using var payload=JsonDocument.Parse(await req.Content!.ReadAsStringAsync());
+        Assert(!payload.RootElement.GetProperty("instructions").GetString()!.Contains("stock, coverage, shortages"));
+        return FakeAiClients.Response(new{operation="generated-query",parameters=new[]{new{name="@Search",value="%ΚΟΤ%"}},sql="SELECT i.Code, i.Description FROM [ES00Kasidis].[dbo].[ESFIItem] AS i WHERE i.Description LIKE @Search",answer="",evidence=Array.Empty<string>()});
+    }));
+    var decision=router.Route(new AskRequest("Είδη Entersoft",new DateOnly(2026,12,10),4,null,null,null,DataSources.Entersoft),core,CancellationToken.None,[],[new("dbo","ESFIItem",["GID","Code","Description"])],"ES00Kasidis").GetAwaiter().GetResult();
+    Assert(decision.Operation=="generated-query" && !decision.Sql!.Contains("BZCOMPID"));
+});
 Console.WriteLine($"{passed} checks passed.");

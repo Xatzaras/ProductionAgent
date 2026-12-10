@@ -112,4 +112,8 @@ body.ai-thinking .sidebar-note .dot{background:#d7ff9e;box-shadow:0 0 8px #b7dc8
 .sql-copy-status{font-size:12px;color:#176442}
 .sql-retouched-pre{background:#102e2a!important;color:#def0e7!important;border-radius:8px!important;padding:12px!important;margin-top:10px!important}
 .sr-copy{position:fixed;left:-9999px;top:0;opacity:0}
+.training-source-bar{padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;font-weight:600;color:#304d41}
+.training-source-tabs{display:flex;gap:8px;flex-wrap:wrap}
+.training-source-tabs .quiet{margin-left:0}
+.training-source-tabs .active-source{background:var(--green);color:#fff}
 @media(max-width:900px){.olap-zones{grid-template-columns:1fr}}

@@ -5,10 +5,12 @@ using ProductionAgent;
 namespace ProductionAgent.Connector;
 public static class SchemaReader
 {
-    public static async Task<DatabaseSchema> Read(IConfiguration config,CancellationToken ct)
+    public static async Task<DatabaseSchema> Read(IConfiguration config,CancellationToken ct,string connectionKey="Sql:ConnectionString")
     {
+        var connString=config[connectionKey];
+        if(string.IsNullOrWhiteSpace(connString)) throw new InvalidOperationException($"Missing connection string for {connectionKey}.");
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);timeout.CancelAfter(TimeSpan.FromSeconds(90));ct=timeout.Token;
-        var settings=new SqlConnectionStringBuilder(config["Sql:ConnectionString"]){ConnectTimeout=8,ApplicationIntent=ApplicationIntent.ReadOnly,ApplicationName="ProductionAgentSchema"};
+        var settings=new SqlConnectionStringBuilder(connString){ConnectTimeout=8,ApplicationIntent=ApplicationIntent.ReadOnly,ApplicationName="ProductionAgentSchema"};
         await using var connection=new SqlConnection(settings.ConnectionString);await connection.OpenAsync(ct);
         await using var command=connection.CreateCommand();command.CommandText=QueryCatalog.Get("schema").Sql;command.CommandTimeout=60;
         await using var rows=await command.ExecuteReaderAsync(ct);

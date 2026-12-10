@@ -22,14 +22,16 @@ public sealed class ConnectorWorker(IConfiguration config, ILogger<ConnectorWork
         if (mode is not ("Demo" or "Sql")) throw new InvalidOperationException("Mode must be Demo or Sql.");
         if (mode == "Sql") SqlSource.ValidateConfiguration(config);
         var stores = Warehouses.Select(config["Connector:StoreIds"]);
+        var hasEntersoft = !string.IsNullOrWhiteSpace(config["EntersoftSql:ConnectionString"]);
+        var jobsPath = hasEntersoft ? "/api/connector/jobs/next?entersoft=1" : "/api/connector/jobs/next";
         using var client = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(10) };
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        logger.LogInformation("Connector running in {Mode} mode. Only outbound requests; no listener.", mode);
+        logger.LogInformation("Connector running in {Mode} mode (Entersoft={Entersoft}). Only outbound requests; no listener.", mode, hasEntersoft);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                using var response = await client.GetAsync("/api/connector/jobs/next", stoppingToken);
+                using var response = await client.GetAsync(jobsPath, stoppingToken);
                 if (response.StatusCode == HttpStatusCode.NoContent) { await Task.Delay(1500, stoppingToken); continue; }
                 response.EnsureSuccessStatusCode();
                 var job = await response.Content.ReadFromJsonAsync<Job>(stoppingToken) ?? throw new InvalidOperationException("Empty job.");
@@ -40,7 +42,8 @@ public sealed class ConnectorWorker(IConfiguration config, ILogger<ConnectorWork
                         throw new InvalidOperationException("Unsupported operation, scope or expired job.");
                     if(job.Operation == "saved-query")
                     {
-                        if(mode != "Sql") result=new(job.Lease,null,"Τα αποθηκευμένα queries απαιτούν πραγματικό SQL connector. Δεν εκτελούνται με δοκιμαστικά δεδομένα.");
+                        var isEntersoftJob = DataSources.Normalize(job.Source) == DataSources.Entersoft;
+                        if(mode != "Sql" && !(isEntersoftJob && hasEntersoft)) result=new(job.Lease,null,"Τα αποθηκευμένα queries απαιτούν πραγματικό SQL connector. Δεν εκτελούνται με δοκιμαστικά δεδομένα.");
                         else result=new(job.Lease,null,null,await SqlSource.ReadQuery(config,job,stoppingToken));
                     }
                     else

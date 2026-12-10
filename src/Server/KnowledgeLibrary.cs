@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ProductionAgent.Server;
 
@@ -13,12 +14,25 @@ public sealed class LibraryConflictException : Exception { }
 
 // Immutable snapshots plus atomic pointer replacement keep Markdown and structured entries consistent.
 // No SQL submitted here is executed, compiled, or added to the connector allowlist.
-public sealed class KnowledgeLibrary(IWebHostEnvironment environment, IConfiguration configuration)
+public sealed class KnowledgeLibrary
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly string directory = Path.GetFullPath(configuration["Knowledge:Directory"] ??
-        Path.Combine(environment.ContentRootPath, "App_Data", "knowledge"));
+    private readonly IWebHostEnvironment environment;
+    private readonly string directory;
+    private readonly string allowedDatabase;
     private readonly SemaphoreSlim gate = new(1, 1);
+
+    [ActivatorUtilitiesConstructor]
+    public KnowledgeLibrary(IWebHostEnvironment environment, IConfiguration configuration)
+        : this(environment, configuration, null, ProductionAgent.SavedQueryPolicy.DatabaseName) { }
+
+    public KnowledgeLibrary(IWebHostEnvironment environment, IConfiguration configuration, string? directoryOverride, string allowedDatabase = ProductionAgent.SavedQueryPolicy.DatabaseName)
+    {
+        this.environment = environment;
+        this.allowedDatabase = allowedDatabase;
+        directory = Path.GetFullPath(directoryOverride ?? configuration["Knowledge:Directory"] ??
+            Path.Combine(environment.ContentRootPath, "App_Data", "knowledge"));
+    }
 
     public async Task<LibrarySnapshot> Read(CancellationToken ct = default)
     {
@@ -34,7 +48,7 @@ public sealed class KnowledgeLibrary(IWebHostEnvironment environment, IConfigura
         return new(revision!, entries, markdown);
     }
 
-    public static LibraryEntry Normalize(LibraryDraft draft)
+    public static LibraryEntry Normalize(LibraryDraft draft, string allowedDatabase = ProductionAgent.SavedQueryPolicy.DatabaseName)
     {
         string Clean(string? value, int maximum, bool required = false)
         {
@@ -48,16 +62,16 @@ public sealed class KnowledgeLibrary(IWebHostEnvironment environment, IConfigura
         if (title.Contains('\n')) throw new ArgumentException("Ο τίτλος πρέπει να είναι σε μία γραμμή.");
         var content = Clean(draft.Content, 6000, true);
         var sql = draft.Kind == "query" ? Clean(draft.Sql, 10000, true) : "";
-        if (draft.Kind == "query") ProductionAgent.SavedQueryPolicy.Validate(sql);
+        if (draft.Kind == "query") ProductionAgent.SavedQueryPolicy.Validate(sql, allowedDatabase);
         var source = Clean(draft.Source, 500);
         return new(draft.Id, draft.Kind, title, content, sql, Clean(draft.Parameters, 2000),
             Clean(draft.Results, 2000), Clean(draft.Limitations, 2000), source.Length == 0 ? "Καταχώριση από τη web εφαρμογή" : source,
             DateTimeOffset.UtcNow, draft.Kind == "query");
     }
 
-    public async Task<LibrarySnapshot> Save(LibraryDraft draft, CancellationToken ct)
+    public async Task<LibrarySnapshot> Save(LibraryDraft draft, CancellationToken ct, string? allowedDatabaseOverride = null)
     {
-        var entry = Normalize(draft);
+        var entry = Normalize(draft, allowedDatabaseOverride ?? allowedDatabase);
         await gate.WaitAsync(ct);
         try
         {
